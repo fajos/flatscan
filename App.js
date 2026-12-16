@@ -261,7 +261,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
   const [aiServerUrl] = useState(getDefaultAiServerUrl);
   const [aiOnline, setAiOnline] = useState(false);
   const [enableDewarp, setEnableDewarp] = useState(true);
-  const [enableFlattenWrinkles, setEnableFlattenWrinkles] = useState(true);
+  const [enableFlattenWrinkles, setEnableFlattenWrinkles] = useState(false);
 
   // FlatScan Pro (One-Time Purchase) State
   const [isPro, setIsPro] = useState(false);
@@ -309,6 +309,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
 
   const [activeHandle, setActiveHandle] = useState(-1);
   const startCornersRef = useRef(corners);
+  const cornersDetectedRef = useRef(false);
 
   // ID Card Dual-Sided state
   const [idCaptureSide, setIdCaptureSide] = useState('front');
@@ -342,23 +343,20 @@ function CamScannerMain({ theme, onToggleTheme }) {
     if (uri.startsWith('data:')) return uri;
 
     try {
-      const b64 = await FileSystem.readAsStringAsync(uri, {
+      let targetUri = uri;
+      if (uri.startsWith('http://') || uri.startsWith('https://')) {
+        if (FileSystem.cacheDirectory) {
+          const tempPath = `${FileSystem.cacheDirectory}flatscan_b64_${Date.now()}.jpg`;
+          const dl = await FileSystem.downloadAsync(uri, tempPath);
+          targetUri = dl.uri;
+        }
+      }
+      const b64 = await FileSystem.readAsStringAsync(targetUri, {
         encoding: FileSystem.EncodingType.Base64
       });
       return `data:image/jpeg;base64,${b64}`;
     } catch (e1) {
-      try {
-        const resp = await fetch(uri);
-        const blob = await resp.blob();
-        return new Promise((resolve) => {
-          const reader = new FileReader();
-          reader.onloadend = () => resolve(reader.result);
-          reader.onerror = () => resolve(uri);
-          reader.readAsDataURL(blob);
-        });
-      } catch (e2) {
-        return uri;
-      }
+      return uri;
     }
   };
 
@@ -489,7 +487,11 @@ function CamScannerMain({ theme, onToggleTheme }) {
   };
 
   const runAutoDetectCorners = async (uri, base64, imgW, imgH) => {
-    resetCropCorners();
+    const w = imgW || rawImageSize.width;
+    const h = imgH || rawImageSize.height;
+    cornersDetectedRef.current = false;
+    resetCropCorners(w, h, 0.04);
+
     try {
       const b64 = await getBase64ForUri(uri, base64);
       if (!b64 || !b64.startsWith('data:')) return;
@@ -507,14 +509,15 @@ function CamScannerMain({ theme, onToggleTheme }) {
       const json = await res.json();
       if (json && json.success && json.normalized_corners) {
         setAiOnline(true);
-        const w = json.width || imgW;
-        const h = json.height || imgH;
-        setRawImageSize({ width: w, height: h });
-    setCurrentImageSize({ width: w, height: h });
-        applyNormalizedCorners(json.normalized_corners, w, h);
+        const detW = json.width || w;
+        const detH = json.height || h;
+        setRawImageSize({ width: detW, height: detH });
+        setCurrentImageSize({ width: detW, height: detH });
+        cornersDetectedRef.current = true;
+        applyNormalizedCorners(json.normalized_corners, detW, detH);
       }
     } catch (e) {
-      // Offline or unreachable — keep default inset corners gracefully
+      setAiOnline(false);
     } finally {
       setIsAiProcessing(false);
       setAiStatusText('');
@@ -539,7 +542,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
     if (isPro) {
       runAutoDetectCorners(uri, base64, w, h);
     } else {
-      resetCropCorners();
+      resetCropCorners(w, h, 0.04);
     }
   };
 
@@ -747,24 +750,26 @@ function CamScannerMain({ theme, onToggleTheme }) {
   // ==========================================
   // 4-Corner Draggable Crop Handles
   // ==========================================
-  const resetCropCorners = () => {
-    const margin = 28;
+  const resetCropCorners = (imgW, imgH, insetFrac = 0) => {
+    const w = imgW || rawImageSize.width;
+    const h = imgH || rawImageSize.height;
+    const { offsetX, offsetY, drawW, drawH } = getRenderedImageRect(w, h);
+    const padX = Math.round(drawW * insetFrac);
+    const padY = Math.round(drawH * insetFrac);
+    const x0 = Math.max(4, Math.round(offsetX + padX));
+    const x1 = Math.min(CROP_BOX_W - 4, Math.round(offsetX + drawW - padX));
+    const y0 = Math.max(4, Math.round(offsetY + padY));
+    const y1 = Math.min(CROP_BOX_H - 4, Math.round(offsetY + drawH - padY));
     setCorners([
-      { x: margin, y: margin },
-      { x: CROP_BOX_W - margin, y: margin },
-      { x: CROP_BOX_W - margin, y: CROP_BOX_H - margin },
-      { x: margin, y: CROP_BOX_H - margin }
+      { x: x0, y: y0 },
+      { x: x1, y: y0 },
+      { x: x1, y: y1 },
+      { x: x0, y: y1 }
     ]);
   };
 
   const handleSelectAllCrop = () => {
-    const margin = 6;
-    setCorners([
-      { x: margin, y: margin },
-      { x: CROP_BOX_W - margin, y: margin },
-      { x: CROP_BOX_W - margin, y: CROP_BOX_H - margin },
-      { x: margin, y: CROP_BOX_H - margin }
-    ]);
+    resetCropCorners(rawImageSize.width, rawImageSize.height, 0);
   };
 
   const createPanResponder = (index) =>
@@ -802,65 +807,113 @@ function CamScannerMain({ theme, onToggleTheme }) {
     setRotationAngle(0);
     const sourceUri = rawImageUri || currentImageUri;
     const sourceB64 = rawImageBase64 || currentImageBase64;
+    const normCorners = getNormalizedCornersFromBox(
+      cornersRef.current,
+      rawImageSize.width,
+      rawImageSize.height
+    );
 
-    if (!isPro) {
-      setFlattenedImageUri(sourceUri);
-      setFlattenedImageBase64(sourceB64);
-      setCurrentImageUri(sourceUri);
-      setCurrentImageBase64(sourceB64);
-      setCurrentFilter('original');
-      setFilterAppliedOnServer(false);
-      setCurrentScreen('enhance');
-      return;
+    // 1. If Pro & optional AI server is online, run full OpenCV warp + dewarp + wrinkle flatten
+    if (isPro && aiOnline) {
+      try {
+        const b64 = await getBase64ForUri(sourceUri, sourceB64);
+        if (b64 && b64.startsWith('data:')) {
+          setIsAiProcessing(true);
+          setAiStatusText('Straightening, dewarping & flattening...');
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 12000);
+          const res = await fetch(`${aiServerUrl.replace(/\/$/, '')}/api/mobile/process`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              image: b64,
+              normalized_corners: normCorners,
+              dewarp: enableDewarp,
+              deskew: true,
+              flatten_wrinkles: enableFlattenWrinkles,
+              filter: 'original'
+            }),
+            signal: controller.signal
+          });
+          clearTimeout(timer);
+          const json = await res.json();
+
+          if (json && json.success && json.image) {
+            setAiOnline(true);
+            if (json.width && json.height) {
+              setCurrentImageSize({ width: json.width, height: json.height });
+            }
+            setFlattenedImageUri(json.image);
+            setFlattenedImageBase64(json.image);
+            setCurrentImageUri(json.image);
+            setCurrentImageBase64(json.image);
+            setCurrentFilter('original');
+            setFilterAppliedOnServer(false);
+            setCurrentScreen('enhance');
+            return;
+          }
+        }
+      } catch (e) {
+        setAiOnline(false);
+      } finally {
+        setIsAiProcessing(false);
+        setAiStatusText('');
+      }
     }
 
+    // 2. Always perform real on-device pixel crop to the user's 4-corner selection (100% offline!)
     try {
-      const b64 = await getBase64ForUri(sourceUri, sourceB64);
-      if (b64 && b64.startsWith('data:')) {
-        setIsAiProcessing(true);
-        setAiStatusText('Straightening, dewarping & flattening...');
-        const normCorners = getNormalizedCornersFromBox(
-          cornersRef.current,
-          rawImageSize.width,
-          rawImageSize.height
+      setIsAiProcessing(true);
+      setAiStatusText('Cropping document...');
+      let localUri = sourceUri;
+      if (localUri && localUri.startsWith('http') && FileSystem.cacheDirectory) {
+        const dlPath = `${FileSystem.cacheDirectory}flatscan_src_${Date.now()}.jpg`;
+        const dl = await FileSystem.downloadAsync(localUri, dlPath);
+        localUri = dl.uri;
+      }
+
+      if (localUri) {
+        // Normalize EXIF orientation first so portrait/landscape dimensions match screen
+        const upright = await ImageManipulator.manipulateAsync(localUri, [], {
+          compress: 1,
+          format: ImageManipulator.SaveFormat.JPEG
+        });
+
+        const xs = normCorners.map((c) => c[0]);
+        const ys = normCorners.map((c) => c[1]);
+        const minX = Math.max(0, Math.min(...xs));
+        const maxX = Math.min(1, Math.max(...xs));
+        const minY = Math.max(0, Math.min(...ys));
+        const maxY = Math.min(1, Math.max(...ys));
+
+        const originX = Math.round(minX * upright.width);
+        const originY = Math.round(minY * upright.height);
+        const cropW = Math.max(40, Math.min(upright.width - originX, Math.round((maxX - minX) * upright.width)));
+        const cropH = Math.max(40, Math.min(upright.height - originY, Math.round((maxY - minY) * upright.height)));
+
+        const cropped = await ImageManipulator.manipulateAsync(
+          upright.uri,
+          [{ crop: { originX, originY, width: cropW, height: cropH } }],
+          {
+            compress: 0.94,
+            format: ImageManipulator.SaveFormat.JPEG,
+            base64: true
+          }
         );
 
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 15000);
-        const res = await fetch(`${aiServerUrl.replace(/\/$/, '')}/api/mobile/process`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            image: b64,
-            normalized_corners: normCorners,
-            dewarp: enableDewarp,
-            deskew: true,
-            flatten_wrinkles: enableFlattenWrinkles,
-            filter: 'original'
-          }),
-          signal: controller.signal
-        });
-        clearTimeout(timer);
-        const json = await res.json();
-
-        if (json && json.success && json.image) {
-          setAiOnline(true);
-          if (json.width && json.height) {
-            setCurrentImageSize({ width: json.width, height: json.height });
-          }
-          setFlattenedImageUri(json.image);
-          setFlattenedImageBase64(json.image);
-          setCurrentImageUri(json.image);
-          setCurrentImageBase64(json.image);
-          setCurrentFilter('original');
-          setFilterAppliedOnServer(false);
-          setCurrentScreen('enhance');
-          return;
-        }
+        const croppedB64 = cropped.base64 ? `data:image/jpeg;base64,${cropped.base64}` : null;
+        setCurrentImageSize({ width: cropped.width, height: cropped.height });
+        setFlattenedImageUri(cropped.uri);
+        setFlattenedImageBase64(croppedB64);
+        setCurrentImageUri(cropped.uri);
+        setCurrentImageBase64(croppedB64);
+        setCurrentFilter(isPro && enableFlattenWrinkles ? 'magic' : 'original');
+        setFilterAppliedOnServer(false);
+        setCurrentScreen('enhance');
+        return;
       }
-    } catch (e) {
-      // Offline fallback: proceed to Enhance screen with local image
-      setAiOnline(false);
+    } catch (cropErr) {
+      // Fallback if crop fails on an unusual URI
     } finally {
       setIsAiProcessing(false);
       setAiStatusText('');
@@ -868,6 +921,8 @@ function CamScannerMain({ theme, onToggleTheme }) {
 
     setFlattenedImageUri(sourceUri);
     setFlattenedImageBase64(sourceB64);
+    setCurrentImageUri(sourceUri);
+    setCurrentImageBase64(sourceB64);
     setCurrentFilter(isPro ? 'magic' : 'original');
     setFilterAppliedOnServer(false);
     setCurrentScreen('enhance');
@@ -1316,80 +1371,87 @@ function CamScannerMain({ theme, onToggleTheme }) {
       );
 
       const allPagesAreIdCards = processedPages.every((p) => p.isIdCard || p.isIdCardA4);
+      const pdfW = allPagesAreIdCards ? 486 : 595;
+      const pdfH = allPagesAreIdCards ? 306 : 842;
 
-      const pageElements = processedPages
-        .map((p, idx) => {
-          if (p.isIdCard || p.isIdCardA4) {
-            const frontSlide = `
-            <div class="idcard-page" style="page-break-after: always; width: 100vw; height: 100vh; margin: 0; padding: 0; overflow: hidden; background: #FFFFFF;">
-              <img src="${p.base64Uri}" style="width: 100%; height: 100%; display: block; object-fit: cover;" />
-            </div>`;
-            const backSlide = p.base64BackUri
-              ? `
-            <div class="idcard-page" style="page-break-after: always; width: 100vw; height: 100vh; margin: 0; padding: 0; overflow: hidden; background: #FFFFFF;">
-              <img src="${p.base64BackUri}" style="width: 100%; height: 100%; display: block; object-fit: cover;" />
-            </div>`
-              : '';
-            return frontSlide + backSlide;
+      // Flatten into individual PDF slides so page-break-after is NEVER added on the final slide
+      const slides = [];
+      processedPages.forEach((p, idx) => {
+        if (p.isIdCard || p.isIdCardA4) {
+          slides.push(`
+            <div class="pdf-page" style="width: ${pdfW}px; height: ${pdfH}px; margin: 0; padding: 0; overflow: hidden; background: #FFFFFF; display: flex; align-items: center; justify-content: center;">
+              <img src="${p.base64Uri}" style="width: ${pdfW}px; height: ${pdfH}px; display: block; object-fit: contain;" />
+            </div>`);
+          if (p.base64BackUri) {
+            slides.push(`
+            <div class="pdf-page" style="width: ${pdfW}px; height: ${pdfH}px; margin: 0; padding: 0; overflow: hidden; background: #FFFFFF; display: flex; align-items: center; justify-content: center;">
+              <img src="${p.base64BackUri}" style="width: ${pdfW}px; height: ${pdfH}px; display: block; object-fit: contain;" />
+            </div>`);
           }
+          return;
+        }
 
-          let filterCss = 'none';
-          if (!p.filterBaked) {
-            if (p.filter === 'magic') {
-              filterCss = 'contrast(140%) brightness(108%) saturate(130%)';
-            } else if (p.filter === 'bw') {
-              filterCss = 'grayscale(100%) contrast(300%) brightness(110%)';
-            } else if (p.filter === 'bw2') {
-              filterCss = 'grayscale(100%) contrast(500%) brightness(95%)';
-            } else if (p.filter === 'grayscale') {
-              filterCss = 'grayscale(100%) contrast(125%)';
-            } else if (p.filter === 'lighten') {
-              filterCss = 'brightness(135%) contrast(115%)';
-            } else if (p.filter === 'invert') {
-              filterCss = 'invert(100%)';
-            } else if (p.filter === 'no_shadow') {
-              filterCss = 'brightness(120%) contrast(135%)';
-            }
+        let filterCss = 'none';
+        if (!p.filterBaked) {
+          if (p.filter === 'magic') {
+            filterCss = 'contrast(140%) brightness(108%) saturate(130%)';
+          } else if (p.filter === 'bw') {
+            filterCss = 'grayscale(100%) contrast(300%) brightness(110%)';
+          } else if (p.filter === 'bw2') {
+            filterCss = 'grayscale(100%) contrast(500%) brightness(95%)';
+          } else if (p.filter === 'grayscale') {
+            filterCss = 'grayscale(100%) contrast(125%)';
+          } else if (p.filter === 'lighten') {
+            filterCss = 'brightness(135%) contrast(115%)';
+          } else if (p.filter === 'invert') {
+            filterCss = 'invert(100%)';
+          } else if (p.filter === 'no_shadow') {
+            filterCss = 'brightness(120%) contrast(135%)';
           }
+        }
 
-          // Embedded Vector SVG Signature
-          let signatureHtml = '';
-          if (p.signature && p.signature.length > 0) {
-            const polylines = p.signature
-              .map(
-                (stroke) =>
-                  `<polyline points="${stroke.map((pt) => `${pt.x},${pt.y}`).join(' ')}" stroke="${p.sigColor || '#001F54'}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none" />`
-              )
-              .join('');
-            signatureHtml = `
-              <svg style="position: absolute; bottom: 60px; right: 40px; width: 180px; height: 90px; z-index: 20; pointer-events: none;" viewBox="0 0 320 160">
-                ${polylines}
-              </svg>
-            `;
-          }
+        // Embedded Vector SVG Signature
+        let signatureHtml = '';
+        if (p.signature && p.signature.length > 0) {
+          const polylines = p.signature
+            .map(
+              (stroke) =>
+                `<polyline points="${stroke.map((pt) => `${pt.x},${pt.y}`).join(' ')}" stroke="${p.sigColor || '#001F54'}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none" />`
+            )
+            .join('');
+          signatureHtml = `
+            <svg style="position: absolute; bottom: 48px; right: 36px; width: 160px; height: 80px; z-index: 20; pointer-events: none;" viewBox="0 0 320 160">
+              ${polylines}
+            </svg>
+          `;
+        }
 
-          const rot = ((p.rotation || 0) % 360 + 360) % 360;
-          const isSideways = rot === 90 || rot === 270;
-          const effW = isSideways ? (p.height || 1400) : (p.width || 1000);
-          const effH = isSideways ? (p.width || 1000) : (p.height || 1400);
-          const isLandscapePage = effW > effH * 1.05;
-          const pageClass = isLandscapePage ? 'landscape-page' : 'portrait-page';
-          const imgSizeCss = isSideways
-            ? 'max-width: 92vh; max-height: 92vw;'
-            : 'max-width: 95%; max-height: 95%;';
+        const rot = ((p.rotation || 0) % 360 + 360) % 360;
+        const isSideways = rot === 90 || rot === 270;
+        const innerW = pdfW - 40;
+        const innerH = pdfH - 40;
+        const imgMaxW = isSideways ? innerH : innerW;
+        const imgMaxH = isSideways ? innerW : innerH;
 
-          return `
-          <div class="${pageClass}" style="page-break-after: always; width: 100%; height: 100vh; padding: 24px; box-sizing: border-box; display: flex; align-items: center; justify-content: center; position: relative; background: #FFFFFF; overflow: hidden;">
-            <img src="${p.base64Uri}" style="${imgSizeCss} object-fit: contain; filter: ${filterCss}; transform: rotate(${rot}deg);" />
+        slides.push(`
+          <div class="pdf-page" style="width: ${pdfW}px; height: ${pdfH}px; padding: 20px; box-sizing: border-box; display: flex; align-items: center; justify-content: center; position: relative; background: #FFFFFF; overflow: hidden;">
+            <img src="${p.base64Uri}" style="max-width: ${imgMaxW}px; max-height: ${imgMaxH}px; object-fit: contain; filter: ${filterCss}; transform: rotate(${rot}deg);" />
             ${
               p.watermark
                 ? `<div style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%) rotate(${p.watermarkRotation || -35}deg); font-size: ${p.watermarkFontSize || 44}px; font-weight: 800; color: ${p.watermarkColor || '#64748B'}; opacity: ${p.watermarkOpacity || 0.25}; font-family: -apple-system, BlinkMacSystemFont, sans-serif; pointer-events: none; text-transform: uppercase; white-space: nowrap; z-index: 10;">${p.watermark}</div>`
                 : ''
             }
             ${signatureHtml}
-            <div style="position: absolute; bottom: 12px; right: 24px; font-size: 11px; color: #94A3B8; font-family: sans-serif;">Page ${idx + 1} of ${processedPages.length}</div>
-          </div>`;
-        })
+            <div style="position: absolute; bottom: 10px; right: 20px; font-size: 10px; color: #94A3B8; font-family: sans-serif;">Page ${idx + 1} of ${processedPages.length}</div>
+          </div>`);
+      });
+
+      const pageElements = slides
+        .map((html, i) =>
+          i < slides.length - 1
+            ? html.replace('class="pdf-page"', 'class="pdf-page page-break"')
+            : html
+        )
         .join('');
 
       const htmlContent = `
@@ -1397,17 +1459,14 @@ function CamScannerMain({ theme, onToggleTheme }) {
         <html>
           <head>
             <meta charset="utf-8" />
+            <meta name="viewport" content="width=${pdfW}, initial-scale=1.0, maximum-scale=1.0" />
             <title>${docTitle}</title>
             <style>
               * { margin: 0; padding: 0; box-sizing: border-box; }
-              html, body { margin: 0; padding: 0; background: #FFFFFF; }
-              @page { size: ${allPagesAreIdCards ? '85.6mm 53.98mm' : 'A4 portrait'}; margin: 0; }
-              @page portraitPage { size: A4 portrait; margin: 0; }
-              @page landscapePage { size: A4 landscape; margin: 0; }
-              @page idCardPage { size: 85.6mm 53.98mm; margin: 0; }
-              .portrait-page { page: portraitPage; }
-              .landscape-page { page: landscapePage; }
-              .idcard-page { page: idCardPage; }
+              html, body { width: ${pdfW}px; margin: 0; padding: 0; background: #FFFFFF; overflow: hidden; }
+              @page { size: ${pdfW}px ${pdfH}px; margin: 0; }
+              .pdf-page { width: ${pdfW}px; height: ${pdfH}px; overflow: hidden; page-break-inside: avoid; }
+              .page-break { page-break-after: always; }
             </style>
           </head>
           <body>
@@ -1416,12 +1475,13 @@ function CamScannerMain({ theme, onToggleTheme }) {
         </html>
       `;
 
-      // Exact ISO/IEC 7810 ID-1 card size in PDF points (85.6mm x 53.98mm = 243pt x 153pt)
-      const printOptions = allPagesAreIdCards
-        ? { html: htmlContent, base64: false, width: 243, height: 153 }
-        : { html: htmlContent, base64: false };
-
-      const { uri: rawPdfUri } = await Print.printToFileAsync(printOptions);
+      const { uri: rawPdfUri } = await Print.printToFileAsync({
+        html: htmlContent,
+        base64: false,
+        width: pdfW,
+        height: pdfH,
+        margins: { top: 0, bottom: 0, left: 0, right: 0 }
+      });
 
       const safeTitle = (docTitle || 'FlatScan_Document')
         .trim()
@@ -2579,7 +2639,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
             style={{
               width: CROP_BOX_W,
               height: CROP_BOX_H,
-              backgroundColor: '#0F172A',
+              backgroundColor: theme.inputBg,
               borderRadius: 12,
               overflow: 'hidden',
               position: 'relative'
@@ -2598,6 +2658,14 @@ function CamScannerMain({ theme, onToggleTheme }) {
                 }}
                 resizeMode="contain"
                 onLoadStart={() => setImageLoading(true)}
+                onLoad={(e) => {
+                  const src = e?.nativeEvent?.source;
+                  if (src && src.width > 0 && src.height > 0 && !cornersDetectedRef.current) {
+                    setRawImageSize({ width: src.width, height: src.height });
+                    setCurrentImageSize({ width: src.width, height: src.height });
+                    resetCropCorners(src.width, src.height, 0);
+                  }
+                }}
                 onLoadEnd={() => setImageLoading(false)}
               />
             ) : null}
@@ -2622,14 +2690,10 @@ function CamScannerMain({ theme, onToggleTheme }) {
               <Svg width={CROP_BOX_W} height={CROP_BOX_H}>
                 <Polygon
                   points={`${corners[0].x},${corners[0].y} ${corners[1].x},${corners[1].y} ${corners[2].x},${corners[2].y} ${corners[3].x},${corners[3].y}`}
-                  fill="rgba(16, 185, 129, 0.22)"
+                  fill="none"
                   stroke="#10B981"
-                  strokeWidth="3.5"
+                  strokeWidth="3"
                 />
-                <Line x1={corners[0].x} y1={corners[0].y} x2={corners[1].x} y2={corners[1].y} stroke="#10B981" strokeWidth="3" />
-                <Line x1={corners[1].x} y1={corners[1].y} x2={corners[2].x} y2={corners[2].y} stroke="#10B981" strokeWidth="3" />
-                <Line x1={corners[2].x} y1={corners[2].y} x2={corners[3].x} y2={corners[3].y} stroke="#10B981" strokeWidth="3" />
-                <Line x1={corners[3].x} y1={corners[3].y} x2={corners[0].x} y2={corners[0].y} stroke="#10B981" strokeWidth="3" />
               </Svg>
             </View>
 
