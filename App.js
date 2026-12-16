@@ -47,7 +47,9 @@ import Svg, {
   Image as SvgImage,
   Polygon,
   Line,
-  Polyline
+  Polyline,
+  Rect,
+  Path
 } from 'react-native-svg';
 
 // Safe dynamic check for native on-device Document Scanner (VisionKit on iOS / ML Kit on Android)
@@ -92,6 +94,57 @@ const FILTERS = [
   { id: 'no_shadow', name: 'No Shadow', icon: '💡', pro: true },
   { id: 'invert', name: 'Invert', icon: '🔄', pro: true }
 ];
+
+// Lightweight crisp vector padlock icon (zero extra bundle overhead)
+function LockIcon({ size = 11, color = '#FBBF24' }) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <Rect x="4" y="11" width="16" height="10" rx="2.5" stroke={color} strokeWidth="2.5" />
+      <Path d="M8 11V7a4 4 0 0 1 8 0v4" stroke={color} strokeWidth="2.5" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+// Reusable crisp vector Lock badge for locked Pro features
+function ProLockBadge({ compact = false }) {
+  if (compact) {
+    return (
+      <View
+        style={{
+          backgroundColor: 'rgba(245, 158, 11, 0.2)',
+          borderColor: 'rgba(245, 158, 11, 0.55)',
+          borderWidth: 1,
+          borderRadius: 99,
+          padding: 3,
+          alignItems: 'center',
+          justifyContent: 'center'
+        }}
+      >
+        <LockIcon size={10} color="#FBBF24" />
+      </View>
+    );
+  }
+  return (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 4,
+        backgroundColor: 'rgba(15, 23, 42, 0.72)',
+        borderColor: 'rgba(251, 191, 36, 0.65)',
+        borderWidth: 1,
+        borderRadius: 99,
+        paddingHorizontal: 8,
+        paddingVertical: 3
+      }}
+    >
+      <LockIcon size={11} color="#FBBF24" />
+      <Text style={{ color: '#FBBF24', fontSize: 10, fontWeight: '800', letterSpacing: 0.4 }}>
+        PRO
+      </Text>
+    </View>
+  );
+}
 
 export default function App() {
   return (
@@ -1378,8 +1431,12 @@ function CamScannerMain() {
               style={{
                 backgroundColor: '#10B981',
                 paddingVertical: 14,
+                paddingHorizontal: 14,
                 borderRadius: 10,
+                flexDirection: 'row',
                 alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
                 marginBottom: 10
               }}
               onPress={() =>
@@ -1388,8 +1445,9 @@ function CamScannerMain() {
               activeOpacity={0.85}
             >
               <Text style={{ color: '#FFFFFF', fontWeight: 'bold', fontSize: 15 }}>
-                ✨ Smart Auto-Scan {!isPro ? '  👑 PRO' : HAS_NATIVE_SCANNER ? '(On-Device)' : ''}
+                ✨ Smart Auto-Scan {isPro && HAS_NATIVE_SCANNER ? '(On-Device)' : ''}
               </Text>
+              {!isPro && <ProLockBadge />}
             </TouchableOpacity>
 
             {/* Primary Action Buttons */}
@@ -1421,12 +1479,15 @@ function CamScannerMain() {
               </TouchableOpacity>
 
               <TouchableOpacity
-                style={styles.pillBtn}
+                style={[
+                  styles.pillBtn,
+                  { flexDirection: 'row', justifyContent: 'center', gap: 5 },
+                  !isPro && { borderWidth: 1, borderColor: 'rgba(245, 158, 11, 0.35)' }
+                ]}
                 onPress={() => requirePro('2-Sided ID Card A4 Mode', () => setShowIdCardModal(true))}
               >
-                <Text style={styles.pillBtnText}>
-                  🪪 ID Card {!isPro ? '👑' : ''}
-                </Text>
+                <Text style={styles.pillBtnText}>🪪 ID Card</Text>
+                {!isPro && <ProLockBadge compact />}
               </TouchableOpacity>
 
               <TouchableOpacity
@@ -1521,10 +1582,12 @@ function CamScannerMain() {
             {isExporting ? (
               <ActivityIndicator color="#FFFFFF" />
             ) : (
-              <Text style={styles.exportBtnText}>
-                📥 Export {pages.length > 1 ? 'Multi-Page ' : ''}PDF ({pages.length})
-                {pages.length > 1 && !isPro ? '  👑 PRO' : ''}
-              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+                <Text style={styles.exportBtnText}>
+                  📥 Export {pages.length > 1 ? 'Multi-Page ' : ''}PDF ({pages.length})
+                </Text>
+                {pages.length > 1 && !isPro && <ProLockBadge />}
+              </View>
             )}
           </TouchableOpacity>
         </View>
@@ -2050,7 +2113,8 @@ function CamScannerMain() {
             style={[
               styles.choicePill,
               isPro && enableDewarp && styles.choicePillActive,
-              { paddingVertical: 10 }
+              !isPro && { borderColor: 'rgba(245, 158, 11, 0.4)' },
+              { paddingVertical: 10, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 6 }
             ]}
             onPress={() =>
               requirePro('AI Bent-Page Dewarping', () => setEnableDewarp((v) => !v))
@@ -2062,15 +2126,17 @@ function CamScannerMain() {
                 isPro && enableDewarp && styles.choicePillTextActive
               ]}
             >
-              📐 Dewarp Bent Page: {isPro ? (enableDewarp ? 'ON' : 'OFF') : '👑 PRO'}
+              📐 Dewarp {isPro ? (enableDewarp ? 'ON' : 'OFF') : ''}
             </Text>
+            {!isPro && <ProLockBadge compact />}
           </TouchableOpacity>
 
           <TouchableOpacity
             style={[
               styles.choicePill,
               isPro && enableFlattenWrinkles && styles.choicePillActive,
-              { paddingVertical: 10 }
+              !isPro && { borderColor: 'rgba(245, 158, 11, 0.4)' },
+              { paddingVertical: 10, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 6 }
             ]}
             onPress={() =>
               requirePro('AI Wrinkle & Shadow Flattening', () =>
@@ -2084,15 +2150,20 @@ function CamScannerMain() {
                 isPro && enableFlattenWrinkles && styles.choicePillTextActive
               ]}
             >
-              📄 Flatten Wrinkles: {isPro ? (enableFlattenWrinkles ? 'ON' : 'OFF') : '👑 PRO'}
+              📄 Flatten {isPro ? (enableFlattenWrinkles ? 'ON' : 'OFF') : ''}
             </Text>
+            {!isPro && <ProLockBadge compact />}
           </TouchableOpacity>
         </View>
 
         {/* Bottom Actions */}
         <View style={styles.cropBottomBar}>
           <TouchableOpacity
-            style={styles.cropActionBtn}
+            style={[
+              styles.cropActionBtn,
+              { flexDirection: 'row', alignItems: 'center', gap: 6 },
+              !isPro && { borderWidth: 1, borderColor: 'rgba(245, 158, 11, 0.4)' }
+            ]}
             onPress={() =>
               requirePro('AI Auto-Edge Detection', () =>
                 runAutoDetectCorners(
@@ -2105,9 +2176,8 @@ function CamScannerMain() {
             }
             disabled={isAiProcessing}
           >
-            <Text style={styles.cropActionText}>
-              ✨ Auto Detect {!isPro ? '👑' : ''}
-            </Text>
+            <Text style={styles.cropActionText}>✨ Auto Detect</Text>
+            {!isPro && <ProLockBadge compact />}
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.cropActionBtn}
@@ -2136,6 +2206,8 @@ function CamScannerMain() {
             </Text>
           </View>
         )}
+
+        {renderPaywallModal()}
       </SafeAreaView>
     );
   }
@@ -2355,15 +2427,18 @@ function CamScannerMain() {
         {/* Tools Row: Flatten, Rotate, Signature, Watermark */}
         <View style={styles.toolsRow}>
           <TouchableOpacity
-            style={styles.toolBtn}
+            style={[
+              styles.toolBtn,
+              { flexDirection: 'row', alignItems: 'center', gap: 5 },
+              !isPro && { borderWidth: 1, borderColor: 'rgba(245, 158, 11, 0.35)' }
+            ]}
             onPress={() =>
               requirePro('AI Dewarp & Wrinkle Flattening', handleAiDewarpCurrent)
             }
             disabled={isAiProcessing}
           >
-            <Text style={styles.toolBtnText}>
-              ✨ Flatten {!isPro ? '👑' : ''}
-            </Text>
+            <Text style={styles.toolBtnText}>✨ Flatten</Text>
+            {!isPro && <ProLockBadge compact />}
           </TouchableOpacity>
 
           <TouchableOpacity
@@ -2374,21 +2449,33 @@ function CamScannerMain() {
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={[styles.toolBtn, activeSignature && styles.toolBtnActive]}
+            style={[
+              styles.toolBtn,
+              { flexDirection: 'row', alignItems: 'center', gap: 5 },
+              activeSignature && styles.toolBtnActive,
+              !isPro && { borderWidth: 1, borderColor: 'rgba(245, 158, 11, 0.35)' }
+            ]}
             onPress={() => requirePro('Finger Signature Stamping', () => setShowSignatureModal(true))}
           >
             <Text style={styles.toolBtnText}>
-              ✍️ Sign {activeSignature ? '✓' : !isPro ? '👑' : ''}
+              ✍️ Sign {activeSignature ? '✓' : ''}
             </Text>
+            {!isPro && <ProLockBadge compact />}
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={[styles.toolBtn, watermarkText ? styles.toolBtnActive : null]}
+            style={[
+              styles.toolBtn,
+              { flexDirection: 'row', alignItems: 'center', gap: 5 },
+              watermarkText ? styles.toolBtnActive : null,
+              !isPro && { borderWidth: 1, borderColor: 'rgba(245, 158, 11, 0.35)' }
+            ]}
             onPress={() => requirePro('Custom Security Watermarks', () => setShowWatermarkModal(true))}
           >
             <Text style={styles.toolBtnText}>
-              🔒 Mark {watermarkText ? '✓' : !isPro ? '👑' : ''}
+              💧 Mark {watermarkText ? '✓' : ''}
             </Text>
+            {!isPro && <ProLockBadge compact />}
           </TouchableOpacity>
         </View>
 
@@ -2417,18 +2504,8 @@ function CamScannerMain() {
                   {f.name}
                 </Text>
                 {f.pro && !isPro && (
-                  <View
-                    style={{
-                      position: 'absolute',
-                      top: 4,
-                      right: 4,
-                      backgroundColor: '#F59E0B',
-                      paddingHorizontal: 4,
-                      paddingVertical: 1,
-                      borderRadius: 4
-                    }}
-                  >
-                    <Text style={{ color: '#0F172A', fontSize: 8, fontWeight: '800' }}>PRO</Text>
+                  <View style={{ position: 'absolute', top: 4, right: 4 }}>
+                    <ProLockBadge compact />
                   </View>
                 )}
               </TouchableOpacity>
