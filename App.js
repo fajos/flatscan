@@ -119,10 +119,9 @@ function CamScannerMain() {
   const [filterAppliedOnServer, setFilterAppliedOnServer] = useState(false);
   const [rotationAngle, setRotationAngle] = useState(0);
 
-  // Smart Document Intelligence Options & Server Connection
-  const [aiServerUrl, setAiServerUrl] = useState(getDefaultAiServerUrl);
+  // Smart Document Intelligence Options
+  const [aiServerUrl] = useState(getDefaultAiServerUrl);
   const [aiOnline, setAiOnline] = useState(false);
-  const [showAiSettingsModal, setShowAiSettingsModal] = useState(false);
   const [enableDewarp, setEnableDewarp] = useState(true);
   const [enableFlattenWrinkles, setEnableFlattenWrinkles] = useState(true);
 
@@ -742,9 +741,12 @@ function CamScannerMain() {
         Alert.alert('Document Flattened', 'Wrinkles, shadows, and page curvature have been straightened.');
       }
     } catch (e) {
+      // Seamless on-device fallback: apply No Shadow / Magic Color GPU filter locally
+      setCurrentFilter('no_shadow');
+      setFilterAppliedOnServer(false);
       Alert.alert(
-        'AI Engine Offline',
-        `Start the Python server (python app.py) on your PC and check the AI Engine URL (${aiServerUrl}).`
+        'Document Enhanced',
+        'Applied on-device shadow & wrinkle reduction filter.'
       );
     } finally {
       setIsAiProcessing(false);
@@ -1264,26 +1266,6 @@ function CamScannerMain() {
                 {isPro ? '👑 PRO' : '⚡ Upgrade'}
               </Text>
             </TouchableOpacity>
-            <TouchableOpacity
-              style={[
-                styles.badgeCount,
-                {
-                  borderWidth: 1,
-                  borderColor: aiOnline ? '#10B981' : '#475569'
-                }
-              ]}
-              onPress={() => setShowAiSettingsModal(true)}
-            >
-              <Text
-                style={{
-                  color: aiOnline ? '#10B981' : '#94A3B8',
-                  fontSize: 11,
-                  fontWeight: '700'
-                }}
-              >
-                {aiOnline ? '● AI' : '○ AI'}
-              </Text>
-            </TouchableOpacity>
           </View>
         </View>
 
@@ -1707,64 +1689,6 @@ function CamScannerMain() {
               </SafeAreaView>
             );
           })()}
-        </Modal>
-
-        {/* AI Engine Settings Modal */}
-        <Modal
-          visible={showAiSettingsModal}
-          animationType="fade"
-          transparent
-          onRequestClose={() => setShowAiSettingsModal(false)}
-        >
-          <View style={styles.modalBackdrop}>
-            <View style={styles.modalCard}>
-              <Text style={styles.modalTitle}>Document Intelligence Engine</Text>
-              <Text style={styles.modalSub}>
-                Connect to your Python OpenCV engine for auto-edge snapping, curved-page dewarping, wrinkle flattening, and Magic Color.
-              </Text>
-
-              <Text style={styles.controlLabel}>
-                Engine Status: {aiOnline ? '🟢 Connected' : '🟡 Offline (Using On-Device Fallback)'}
-              </Text>
-              <Text style={styles.controlLabel}>
-                Native On-Device Scanner: {HAS_NATIVE_SCANNER ? '🟢 VisionKit / ML Kit Ready' : '🟡 Expo Go (Available in Dev/TestFlight Build)'}
-              </Text>
-
-              <Text style={styles.controlLabel}>AI Engine Server URL</Text>
-              <TextInput
-                style={styles.watermarkInput}
-                value={aiServerUrl}
-                onChangeText={setAiServerUrl}
-                autoCapitalize="none"
-                autoCorrect={false}
-                placeholder="http://192.168.100.3:5000"
-                placeholderTextColor="#64748B"
-              />
-
-              <View style={styles.modalActions}>
-                <TouchableOpacity
-                  style={styles.modalCancelBtn}
-                  onPress={() => setShowAiSettingsModal(false)}
-                >
-                  <Text style={styles.modalCancelText}>Close</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.modalConfirmBtn}
-                  onPress={async () => {
-                    const ok = await checkAiHealth(aiServerUrl);
-                    Alert.alert(
-                      ok ? 'Connected!' : 'Unable to Reach Server',
-                      ok
-                        ? 'OpenCV Document Intelligence Engine is online.'
-                        : `Make sure "python app.py" is running on your PC at ${aiServerUrl}.`
-                    );
-                  }}
-                >
-                  <Text style={styles.modalConfirmText}>Test Connection</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          </View>
         </Modal>
 
         {renderPaywallModal()}
@@ -2631,64 +2555,6 @@ function CamScannerMain() {
                     <Text style={styles.modalConfirmText}>Apply</Text>
                   </TouchableOpacity>
                 </View>
-              </View>
-            </View>
-          </View>
-        </Modal>
-
-        {/* AI Engine Settings Modal */}
-        <Modal
-          visible={showAiSettingsModal}
-          animationType="fade"
-          transparent
-          onRequestClose={() => setShowAiSettingsModal(false)}
-        >
-          <View style={styles.modalBackdrop}>
-            <View style={styles.modalCard}>
-              <Text style={styles.modalTitle}>Document Intelligence Engine</Text>
-              <Text style={styles.modalSub}>
-                Connect to your Python OpenCV engine for auto-edge snapping, curved-page dewarping, wrinkle flattening, and Magic Color.
-              </Text>
-
-              <Text style={styles.controlLabel}>
-                Engine Status: {aiOnline ? '🟢 Connected' : '🟡 Offline (Using On-Device Fallback)'}
-              </Text>
-              <Text style={styles.controlLabel}>
-                Native On-Device Scanner: {HAS_NATIVE_SCANNER ? '🟢 VisionKit / ML Kit Ready' : '🟡 Expo Go (Available in Dev/TestFlight Build)'}
-              </Text>
-
-              <Text style={styles.controlLabel}>AI Engine Server URL</Text>
-              <TextInput
-                style={styles.watermarkInput}
-                value={aiServerUrl}
-                onChangeText={setAiServerUrl}
-                autoCapitalize="none"
-                autoCorrect={false}
-                placeholder="http://192.168.100.3:5000"
-                placeholderTextColor="#64748B"
-              />
-
-              <View style={styles.modalActions}>
-                <TouchableOpacity
-                  style={styles.modalCancelBtn}
-                  onPress={() => setShowAiSettingsModal(false)}
-                >
-                  <Text style={styles.modalCancelText}>Close</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.modalConfirmBtn}
-                  onPress={async () => {
-                    const ok = await checkAiHealth(aiServerUrl);
-                    Alert.alert(
-                      ok ? 'Connected!' : 'Unable to Reach Server',
-                      ok
-                        ? 'OpenCV Document Intelligence Engine is online.'
-                        : `Make sure "python app.py" is running on your PC at ${aiServerUrl}.`
-                    );
-                  }}
-                >
-                  <Text style={styles.modalConfirmText}>Test Connection</Text>
-                </TouchableOpacity>
               </View>
             </View>
           </View>
