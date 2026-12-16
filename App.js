@@ -1,20 +1,3308 @@
-import { StatusBar } from 'expo-status-bar';
-import { StyleSheet, Text, View } from 'react-native';
+import React, { useState, useRef, useEffect } from 'react';
+import {
+  StyleSheet,
+  Text,
+  View,
+  TouchableOpacity,
+  Image,
+  ScrollView,
+  StatusBar,
+  Dimensions,
+  Alert,
+  Modal,
+  TextInput,
+  PanResponder,
+  ActivityIndicator,
+  NativeModules,
+  TurboModuleRegistry
+} from 'react-native';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import Constants from 'expo-constants';
+import { CameraView, useCameraPermissions } from 'expo-camera';
+import * as ImagePicker from 'expo-image-picker';
+import * as Print from 'expo-print';
+import * as Sharing from 'expo-sharing';
+import * as FileSystem from 'expo-file-system/legacy';
+import {
+  DEFAULT_PRO_PRICE,
+  isRevenueCatConfigured,
+  initPurchases,
+  checkProStatus,
+  fetchProOffering,
+  purchasePro,
+  restoreProPurchases
+} from './purchases';
+import Svg, {
+  Defs,
+  Filter,
+  FeColorMatrix,
+  Image as SvgImage,
+  Polygon,
+  Line,
+  Polyline
+} from 'react-native-svg';
+
+// Safe dynamic check for native on-device Document Scanner (VisionKit on iOS / ML Kit on Android)
+// Available in Expo Development Builds and TestFlight / Production builds; safely skipped in Expo Go.
+let NativeDocumentScanner = null;
+const HAS_NATIVE_SCANNER = Boolean(
+  NativeModules.DocumentScanner ||
+  NativeModules.RNDocumentScannerPlugin ||
+  (TurboModuleRegistry && TurboModuleRegistry.get && TurboModuleRegistry.get('DocumentScanner'))
+);
+if (HAS_NATIVE_SCANNER) {
+  try {
+    const mod = require('react-native-document-scanner-plugin');
+    NativeDocumentScanner = mod.default || mod;
+  } catch (e) {
+    NativeDocumentScanner = null;
+  }
+}
+
+const getDefaultAiServerUrl = () => {
+  const hostUri =
+    Constants.expoConfig?.hostUri ||
+    Constants.manifest2?.extra?.expoGo?.debuggerHost ||
+    '';
+  const host = hostUri.split(':')[0];
+  if (host && /^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    return `http://${host}:5000`;
+  }
+  return 'http://192.168.100.3:5000';
+};
+
+const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
+
+// Available FlatScan Filters (Pro filters unlocked via One-Time Purchase)
+const FILTERS = [
+  { id: 'original', name: 'Original', icon: '📷', pro: false },
+  { id: 'magic', name: 'Magic Color', icon: '✨', pro: true },
+  { id: 'lighten', name: 'Lighten', icon: '☀️', pro: false },
+  { id: 'bw', name: 'B&W', icon: '📄', pro: false },
+  { id: 'bw2', name: 'B&W 2', icon: '📑', pro: true },
+  { id: 'grayscale', name: 'Grayscale', icon: '🩶', pro: false },
+  { id: 'no_shadow', name: 'No Shadow', icon: '💡', pro: true },
+  { id: 'invert', name: 'Invert', icon: '🔄', pro: true }
+];
 
 export default function App() {
   return (
-    <View style={styles.container}>
-      <Text>Open up App.js to start working on your app!</Text>
-      <StatusBar style="auto" />
-    </View>
+    <SafeAreaProvider style={{ flex: 1 }}>
+      <StatusBar barStyle="light-content" backgroundColor="#0F172A" />
+      <View style={{ flex: 1, backgroundColor: '#0F172A' }}>
+        <CamScannerMain />
+      </View>
+    </SafeAreaProvider>
   );
+}
+
+function CamScannerMain() {
+  // Navigation State: 'home' | 'camera' | 'crop' | 'enhance'
+  const [currentScreen, setCurrentScreen] = useState('home');
+  const [docTitle, setDocTitle] = useState('Document_001');
+  const [pages, setPages] = useState([]);
+
+  // Active editing image & base64 representation
+  const [rawImageUri, setRawImageUri] = useState(null);
+  const [rawImageBase64, setRawImageBase64] = useState(null);
+  const [rawImageSize, setRawImageSize] = useState({ width: 1000, height: 1400 });
+  const [currentImageSize, setCurrentImageSize] = useState({ width: 1000, height: 1400 });
+  const [enhanceBoxSize, setEnhanceBoxSize] = useState({ width: Math.round(SCREEN_WIDTH - 32), height: Math.round(Math.min(SCREEN_HEIGHT * 0.58, 480)) });
+  const [flattenedImageUri, setFlattenedImageUri] = useState(null);
+  const [flattenedImageBase64, setFlattenedImageBase64] = useState(null);
+  const [currentImageUri, setCurrentImageUri] = useState(null);
+  const [currentImageBase64, setCurrentImageBase64] = useState(null);
+  const [imageLoading, setImageLoading] = useState(false);
+  const [isAiProcessing, setIsAiProcessing] = useState(false);
+  const [aiStatusText, setAiStatusText] = useState('');
+  const [currentFilter, setCurrentFilter] = useState('magic');
+  const [filterAppliedOnServer, setFilterAppliedOnServer] = useState(false);
+  const [rotationAngle, setRotationAngle] = useState(0);
+
+  // Smart Document Intelligence Options & Server Connection
+  const [aiServerUrl, setAiServerUrl] = useState(getDefaultAiServerUrl);
+  const [aiOnline, setAiOnline] = useState(false);
+  const [showAiSettingsModal, setShowAiSettingsModal] = useState(false);
+  const [enableDewarp, setEnableDewarp] = useState(true);
+  const [enableFlattenWrinkles, setEnableFlattenWrinkles] = useState(true);
+
+  // FlatScan Pro (One-Time Purchase) State
+  const [isPro, setIsPro] = useState(false);
+  const [proPrice, setProPrice] = useState(DEFAULT_PRO_PRICE);
+  const [showPaywallModal, setShowPaywallModal] = useState(false);
+  const [paywallFeature, setPaywallFeature] = useState('');
+  const [isPurchasing, setIsPurchasing] = useState(false);
+
+  // Watermark state with editable font size, opacity, rotation, color
+  const [showWatermarkModal, setShowWatermarkModal] = useState(false);
+  const [watermarkText, setWatermarkText] = useState('');
+  const [watermarkFontSize, setWatermarkFontSize] = useState(38);
+  const [watermarkOpacity, setWatermarkOpacity] = useState(0.25);
+  const [watermarkRotation, setWatermarkRotation] = useState(-35);
+  const [watermarkColor, setWatermarkColor] = useState('#FFFFFF');
+
+  // Signature state with multi-stroke polyline
+  const [showSignatureModal, setShowSignatureModal] = useState(false);
+  const [signatureStrokes, setSignatureStrokes] = useState([]);
+  const [currentStroke, setCurrentStroke] = useState([]);
+  const [activeSignature, setActiveSignature] = useState(null);
+  const [sigColor, setSigColor] = useState('#001F54');
+  const currentStrokeRef = useRef([]);
+
+  // Camera state
+  const [permission, requestPermission] = useCameraPermissions();
+  const [cameraFacing, setCameraFacing] = useState('back');
+  const [cameraFlash, setCameraFlash] = useState('off');
+  const cameraRef = useRef(null);
+
+  // 4-Corner Crop Canvas dimensions (Strictly bounded pixel dimensions)
+  const CROP_BOX_W = Math.round(SCREEN_WIDTH - 32);
+  const CROP_BOX_H = Math.round(Math.min(SCREEN_HEIGHT * 0.58, 480));
+
+  const [corners, setCorners] = useState([
+    { x: 30, y: 30 },
+    { x: CROP_BOX_W - 30, y: 30 },
+    { x: CROP_BOX_W - 30, y: CROP_BOX_H - 30 },
+    { x: 30, y: CROP_BOX_H - 30 }
+  ]);
+  const cornersRef = useRef(corners);
+  cornersRef.current = corners;
+
+  const [activeHandle, setActiveHandle] = useState(-1);
+  const startCornersRef = useRef(corners);
+
+  // ID Card Dual-Sided state
+  const [showIdCardModal, setShowIdCardModal] = useState(false);
+  const [idFrontUri, setIdFrontUri] = useState(null);
+  const [idFrontBase64, setIdFrontBase64] = useState(null);
+  const [idBackUri, setIdBackUri] = useState(null);
+  const [idBackBase64, setIdBackBase64] = useState(null);
+
+  const [isExporting, setIsExporting] = useState(false);
+  const [previewPageIndex, setPreviewPageIndex] = useState(null);
+  const [editingPageIndex, setEditingPageIndex] = useState(null);
+
+  // ==========================================
+  // Helper: Reliable Base64 Retrieval (Triple Fallback)
+  // ==========================================
+  const getBase64ForUri = async (uri, fallbackBase64) => {
+    if (fallbackBase64) {
+      return fallbackBase64.startsWith('data:')
+        ? fallbackBase64
+        : `data:image/jpeg;base64,${fallbackBase64}`;
+    }
+    if (!uri) return '';
+    if (uri.startsWith('data:')) return uri;
+
+    try {
+      const b64 = await FileSystem.readAsStringAsync(uri, {
+        encoding: FileSystem.EncodingType.Base64
+      });
+      return `data:image/jpeg;base64,${b64}`;
+    } catch (e1) {
+      try {
+        const resp = await fetch(uri);
+        const blob = await resp.blob();
+        return new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onloadend = () => resolve(reader.result);
+          reader.onerror = () => resolve(uri);
+          reader.readAsDataURL(blob);
+        });
+      } catch (e2) {
+        return uri;
+      }
+    }
+  };
+
+  // ==========================================
+  // Smart AI Engine Connectivity & Coordinate Mapping
+  // ==========================================
+  const checkAiHealth = async (urlToCheck = aiServerUrl) => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2500);
+      const res = await fetch(`${urlToCheck.replace(/\/$/, '')}/api/mobile/health`, {
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      const json = await res.json();
+      const ok = Boolean(json && json.success);
+      setAiOnline(ok);
+      return ok;
+    } catch (e) {
+      setAiOnline(false);
+      return false;
+    }
+  };
+
+  useEffect(() => {
+    checkAiHealth();
+    (async () => {
+      await initPurchases();
+      const unlocked = await checkProStatus();
+      setIsPro(unlocked);
+      const offering = await fetchProOffering();
+      if (offering?.priceString) {
+        setProPrice(offering.priceString);
+      }
+    })();
+  }, []);
+
+  const openPaywall = (featureLabel = '') => {
+    setPaywallFeature(featureLabel);
+    setShowPaywallModal(true);
+  };
+
+  const requirePro = (featureLabel, onAllowed) => {
+    if (isPro) {
+      onAllowed();
+    } else {
+      openPaywall(featureLabel);
+    }
+  };
+
+  const handlePurchasePro = async () => {
+    setIsPurchasing(true);
+    try {
+      const res = await purchasePro();
+      if (res.success) {
+        setIsPro(true);
+        setShowPaywallModal(false);
+        Alert.alert('Welcome to FlatScan Pro!', 'All Pro features are now unlocked forever.');
+      } else if (!res.cancelled && res.message) {
+        Alert.alert('FlatScan Pro', res.message);
+      }
+    } finally {
+      setIsPurchasing(false);
+    }
+  };
+
+  const handleRestorePurchases = async () => {
+    setIsPurchasing(true);
+    try {
+      const res = await restoreProPurchases();
+      if (res.success) {
+        setIsPro(true);
+        setShowPaywallModal(false);
+      }
+      if (res.message) {
+        Alert.alert('Restore Purchases', res.message);
+      }
+    } finally {
+      setIsPurchasing(false);
+    }
+  };
+
+  // Compute exact displayed image rectangle inside CROP_BOX_W x CROP_BOX_H for resizeMode="contain"
+  const getRenderedImageRect = (imgW, imgH) => {
+    const safeW = imgW || CROP_BOX_W;
+    const safeH = imgH || CROP_BOX_H;
+    const scale = Math.min(CROP_BOX_W / safeW, CROP_BOX_H / safeH);
+    const drawW = safeW * scale;
+    const drawH = safeH * scale;
+    const offsetX = (CROP_BOX_W - drawW) / 2;
+    const offsetY = (CROP_BOX_H - drawH) / 2;
+    return { offsetX, offsetY, drawW, drawH };
+  };
+
+  const applyNormalizedCorners = (normCorners, imgW, imgH) => {
+    const { offsetX, offsetY, drawW, drawH } = getRenderedImageRect(imgW, imgH);
+    const mapped = normCorners.map(([nx, ny]) => ({
+      x: Math.round(Math.max(8, Math.min(CROP_BOX_W - 8, offsetX + nx * drawW))),
+      y: Math.round(Math.max(8, Math.min(CROP_BOX_H - 8, offsetY + ny * drawH)))
+    }));
+    setCorners(mapped);
+  };
+
+  const getNormalizedCornersFromBox = (boxCorners, imgW, imgH) => {
+    const { offsetX, offsetY, drawW, drawH } = getRenderedImageRect(imgW, imgH);
+    return boxCorners.map((pt) => [
+      Math.max(0, Math.min(1, (pt.x - offsetX) / Math.max(drawW, 1))),
+      Math.max(0, Math.min(1, (pt.y - offsetY) / Math.max(drawH, 1)))
+    ]);
+  };
+
+  const runAutoDetectCorners = async (uri, base64, imgW, imgH) => {
+    resetCropCorners();
+    try {
+      const b64 = await getBase64ForUri(uri, base64);
+      if (!b64 || !b64.startsWith('data:')) return;
+      setIsAiProcessing(true);
+      setAiStatusText('Detecting document edges...');
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const res = await fetch(`${aiServerUrl.replace(/\/$/, '')}/api/mobile/detect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image: b64 }),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      const json = await res.json();
+      if (json && json.success && json.normalized_corners) {
+        setAiOnline(true);
+        const w = json.width || imgW;
+        const h = json.height || imgH;
+        setRawImageSize({ width: w, height: h });
+    setCurrentImageSize({ width: w, height: h });
+        applyNormalizedCorners(json.normalized_corners, w, h);
+      }
+    } catch (e) {
+      // Offline or unreachable — keep default inset corners gracefully
+    } finally {
+      setIsAiProcessing(false);
+      setAiStatusText('');
+    }
+  };
+
+  const openImageInCropEditor = (uri, base64, width, height) => {
+    const w = width || 1000;
+    const h = height || 1400;
+    setRawImageUri(uri);
+    setRawImageBase64(base64 || null);
+    setRawImageSize({ width: w, height: h });
+    setCurrentImageSize({ width: w, height: h });
+    setFlattenedImageUri(null);
+    setFlattenedImageBase64(null);
+    setCurrentImageUri(uri);
+    setCurrentImageBase64(base64 || null);
+    setFilterAppliedOnServer(false);
+    setActiveSignature(null);
+    setEditingPageIndex(null);
+    setCurrentScreen('crop');
+    if (isPro) {
+      runAutoDetectCorners(uri, base64, w, h);
+    } else {
+      resetCropCorners();
+    }
+  };
+
+  // Option 2: Native On-Device Scanner (Apple VisionKit on iOS / Google ML Kit on Android)
+  const handleSmartOnDeviceScan = async () => {
+    if (!NativeDocumentScanner || !NativeDocumentScanner.scanDocument) {
+      Alert.alert(
+        'Native On-Device Scanner',
+        'Apple VisionKit / ML Kit on-device scanning activates automatically in a Development Build or TestFlight build.\n\nIn Expo Go, use "Open Camera" + the OpenCV AI Engine for full dewarping and wrinkle flattening.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Open Camera Now', onPress: handleLaunchNativeCamera }
+        ]
+      );
+      return;
+    }
+
+    try {
+      const { scannedImages, status } = await NativeDocumentScanner.scanDocument({
+        maxNumPages: 1,
+        letUserAdjustCrop: true,
+        responseType: 'imageFilePath'
+      });
+
+      if (status === 'success' && scannedImages && scannedImages.length > 0) {
+        const scannedUri = scannedImages[0];
+        Image.getSize(
+          scannedUri,
+          (w, h) => {
+            setRawImageSize({ width: w, height: h });
+            setCurrentImageSize({ width: w, height: h });
+          },
+          () => {}
+        );
+        const b64DataUri = await getBase64ForUri(scannedUri, null);
+        setRawImageUri(scannedUri);
+        setRawImageBase64(b64DataUri);
+        setFlattenedImageUri(scannedUri);
+        setFlattenedImageBase64(b64DataUri);
+        setCurrentImageUri(scannedUri);
+        setCurrentImageBase64(b64DataUri);
+        setFilterAppliedOnServer(false);
+        setCurrentFilter('original');
+        setRotationAngle(0);
+        setActiveSignature(null);
+        setEditingPageIndex(null);
+        setCurrentScreen('enhance');
+      }
+    } catch (err) {
+      Alert.alert('Scanner Error', err.message || 'Unable to launch native document scanner.');
+    }
+  };
+
+  // ==========================================
+  // Camera & Image Acquisition
+  // ==========================================
+  const handleStartInAppCamera = async () => {
+    try {
+      if (!permission?.granted) {
+        const res = await requestPermission();
+        if (!res.granted) {
+          Alert.alert(
+            'Camera Permission',
+            'In-app camera permission was not granted. Opening the native system camera instead.',
+            [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Open System Camera', onPress: handleLaunchNativeCamera }
+            ]
+          );
+          return;
+        }
+      }
+      setCurrentScreen('camera');
+    } catch (e) {
+      handleLaunchNativeCamera();
+    }
+  };
+
+  const handleLaunchNativeCamera = async () => {
+    try {
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ['images'],
+        allowsEditing: false,
+        quality: 0.92,
+        base64: true
+      });
+
+      if (!result.canceled && result.assets && result.assets.length > 0) {
+        const asset = result.assets[0];
+        openImageInCropEditor(asset.uri, asset.base64 || null, asset.width, asset.height);
+      }
+    } catch (err) {
+      Alert.alert('Camera Error', err.message || 'Unable to open camera.');
+    }
+  };
+
+  const handleCapturePhoto = async () => {
+    if (cameraRef.current) {
+      try {
+        const photo = await cameraRef.current.takePictureAsync({
+          quality: 0.92,
+          skipProcessing: false,
+          base64: true
+        });
+        if (photo && photo.uri) {
+          openImageInCropEditor(photo.uri, photo.base64 || null, photo.width, photo.height);
+        }
+      } catch (err) {
+        Alert.alert('Capture Issue', 'Switching to high-resolution system camera.', [
+          { text: 'OK', onPress: handleLaunchNativeCamera }
+        ]);
+      }
+    } else {
+      handleLaunchNativeCamera();
+    }
+  };
+
+  const handlePickFromGallery = async () => {
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: false,
+        quality: 0.92,
+        base64: true
+      });
+
+      if (!result.canceled && result.assets && result.assets.length > 0) {
+        const asset = result.assets[0];
+        openImageInCropEditor(asset.uri, asset.base64 || null, asset.width, asset.height);
+      }
+    } catch (err) {
+      Alert.alert('Gallery Error', err.message || 'Unable to open photo library.');
+    }
+  };
+
+  const loadSampleDocument = () => {
+    const sampleUri =
+      'https://images.unsplash.com/photo-1589829545856-d10d557cf95f?auto=format&fit=crop&w=1200&q=80';
+    openImageInCropEditor(sampleUri, null, 1200, 800);
+  };
+
+  // ==========================================
+  // 4-Corner Draggable Crop Handles
+  // ==========================================
+  const resetCropCorners = () => {
+    const margin = 28;
+    setCorners([
+      { x: margin, y: margin },
+      { x: CROP_BOX_W - margin, y: margin },
+      { x: CROP_BOX_W - margin, y: CROP_BOX_H - margin },
+      { x: margin, y: CROP_BOX_H - margin }
+    ]);
+  };
+
+  const handleSelectAllCrop = () => {
+    const margin = 6;
+    setCorners([
+      { x: margin, y: margin },
+      { x: CROP_BOX_W - margin, y: margin },
+      { x: CROP_BOX_W - margin, y: CROP_BOX_H - margin },
+      { x: margin, y: CROP_BOX_H - margin }
+    ]);
+  };
+
+  const createPanResponder = (index) =>
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderGrant: () => {
+        setActiveHandle(index);
+        startCornersRef.current = JSON.parse(JSON.stringify(cornersRef.current));
+      },
+      onPanResponderMove: (evt, gestureState) => {
+        const start = startCornersRef.current[index];
+        if (!start) return;
+        const newX = Math.max(8, Math.min(CROP_BOX_W - 8, start.x + gestureState.dx));
+        const newY = Math.max(8, Math.min(CROP_BOX_H - 8, start.y + gestureState.dy));
+        setCorners((prev) => {
+          const next = [...prev];
+          next[index] = { x: Math.round(newX), y: Math.round(newY) };
+          return next;
+        });
+      },
+      onPanResponderRelease: () => {
+        setActiveHandle(-1);
+      }
+    });
+
+  const panResponders = [
+    useRef(createPanResponder(0)).current,
+    useRef(createPanResponder(1)).current,
+    useRef(createPanResponder(2)).current,
+    useRef(createPanResponder(3)).current
+  ];
+
+  const handleConfirmCrop = async () => {
+    setRotationAngle(0);
+    const sourceUri = rawImageUri || currentImageUri;
+    const sourceB64 = rawImageBase64 || currentImageBase64;
+
+    if (!isPro) {
+      setFlattenedImageUri(sourceUri);
+      setFlattenedImageBase64(sourceB64);
+      setCurrentImageUri(sourceUri);
+      setCurrentImageBase64(sourceB64);
+      setCurrentFilter('original');
+      setFilterAppliedOnServer(false);
+      setCurrentScreen('enhance');
+      return;
+    }
+
+    try {
+      const b64 = await getBase64ForUri(sourceUri, sourceB64);
+      if (b64 && b64.startsWith('data:')) {
+        setIsAiProcessing(true);
+        setAiStatusText('Straightening, dewarping & flattening...');
+        const normCorners = getNormalizedCornersFromBox(
+          cornersRef.current,
+          rawImageSize.width,
+          rawImageSize.height
+        );
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        const res = await fetch(`${aiServerUrl.replace(/\/$/, '')}/api/mobile/process`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            image: b64,
+            normalized_corners: normCorners,
+            dewarp: enableDewarp,
+            deskew: true,
+            flatten_wrinkles: enableFlattenWrinkles,
+            filter: 'original'
+          }),
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        const json = await res.json();
+
+        if (json && json.success && json.image) {
+          setAiOnline(true);
+          if (json.width && json.height) {
+            setCurrentImageSize({ width: json.width, height: json.height });
+          }
+          setFlattenedImageUri(json.image);
+          setFlattenedImageBase64(json.image);
+          setCurrentImageUri(json.image);
+          setCurrentImageBase64(json.image);
+          setCurrentFilter('original');
+          setFilterAppliedOnServer(false);
+          setCurrentScreen('enhance');
+          return;
+        }
+      }
+    } catch (e) {
+      // Offline fallback: proceed to Enhance screen with local image
+      setAiOnline(false);
+    } finally {
+      setIsAiProcessing(false);
+      setAiStatusText('');
+    }
+
+    setFlattenedImageUri(sourceUri);
+    setFlattenedImageBase64(sourceB64);
+    setCurrentFilter(isPro ? 'magic' : 'original');
+    setFilterAppliedOnServer(false);
+    setCurrentScreen('enhance');
+  };
+
+  const handleSelectFilter = async (filterId) => {
+    const filterDef = FILTERS.find((f) => f.id === filterId);
+    if (filterDef?.pro && !isPro) {
+      openPaywall(`${filterDef.name} Filter`);
+      return;
+    }
+
+    setCurrentFilter(filterId);
+
+    if (filterId === 'original') {
+      if (flattenedImageUri) {
+        setCurrentImageUri(flattenedImageUri);
+        setCurrentImageBase64(flattenedImageBase64);
+      }
+      setFilterAppliedOnServer(false);
+      return;
+    }
+
+    if (!aiOnline || !isPro) {
+      setFilterAppliedOnServer(false);
+      return;
+    }
+
+    const baseUri = flattenedImageUri || currentImageUri;
+    const baseB64 = flattenedImageBase64 || currentImageBase64;
+    try {
+      const b64 = await getBase64ForUri(baseUri, baseB64);
+      if (!b64 || !b64.startsWith('data:')) return;
+      setIsAiProcessing(true);
+      setAiStatusText(`Applying ${FILTERS.find((f) => f.id === filterId)?.name || filterId}...`);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      const res = await fetch(`${aiServerUrl.replace(/\/$/, '')}/api/mobile/process`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image: b64,
+          skip_warp: true,
+          dewarp: false,
+          deskew: false,
+          flatten_wrinkles: false,
+          filter: filterId
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      const json = await res.json();
+      if (json && json.success && json.image) {
+        setCurrentImageUri(json.image);
+        setCurrentImageBase64(json.image);
+        setFilterAppliedOnServer(true);
+      } else {
+        setFilterAppliedOnServer(false);
+      }
+    } catch (e) {
+      setFilterAppliedOnServer(false);
+    } finally {
+      setIsAiProcessing(false);
+      setAiStatusText('');
+    }
+  };
+
+  const handleAiDewarpCurrent = async () => {
+    const baseUri = flattenedImageUri || currentImageUri;
+    const baseB64 = flattenedImageBase64 || currentImageBase64;
+    try {
+      const b64 = await getBase64ForUri(baseUri, baseB64);
+      if (!b64 || !b64.startsWith('data:')) return;
+      setIsAiProcessing(true);
+      setAiStatusText('Flattening wrinkles & straightening bent page...');
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      const res = await fetch(`${aiServerUrl.replace(/\/$/, '')}/api/mobile/process`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image: b64,
+          skip_warp: true,
+          dewarp: true,
+          deskew: true,
+          flatten_wrinkles: true,
+          filter: currentFilter
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      const json = await res.json();
+      if (json && json.success && json.image) {
+        setAiOnline(true);
+        setFlattenedImageUri(json.image);
+        setFlattenedImageBase64(json.image);
+        setCurrentImageUri(json.image);
+        setCurrentImageBase64(json.image);
+        setFilterAppliedOnServer(currentFilter !== 'original');
+        Alert.alert('Document Flattened', 'Wrinkles, shadows, and page curvature have been straightened.');
+      }
+    } catch (e) {
+      Alert.alert(
+        'AI Engine Offline',
+        `Start the Python server (python app.py) on your PC and check the AI Engine URL (${aiServerUrl}).`
+      );
+    } finally {
+      setIsAiProcessing(false);
+      setAiStatusText('');
+    }
+  };
+
+  // ==========================================
+  // Enhancement Studio & Page Management
+  // ==========================================
+  const handleSavePage = () => {
+    const pageData = {
+      id: editingPageIndex !== null && pages[editingPageIndex] ? pages[editingPageIndex].id : 'page_' + Date.now(),
+      uri: currentImageUri,
+      base64: currentImageBase64,
+      width: currentImageSize.width,
+      height: currentImageSize.height,
+      filter: currentFilter,
+      filterBaked: filterAppliedOnServer,
+      rotation: rotationAngle,
+      watermark: watermarkText,
+      watermarkFontSize,
+      watermarkOpacity,
+      watermarkRotation,
+      watermarkColor,
+      signature: activeSignature ? [...activeSignature] : null,
+      sigColor
+    };
+
+    if (editingPageIndex !== null) {
+      setPages((prev) => prev.map((item, i) => (i === editingPageIndex ? pageData : item)));
+      setEditingPageIndex(null);
+      setCurrentScreen('home');
+      Alert.alert('Page Updated', 'Your changes have been saved.');
+    } else {
+      setPages((prev) => [...prev, pageData]);
+      setCurrentScreen('home');
+      Alert.alert('Page Saved', 'Document page has been saved to your session.');
+    }
+  };
+
+  const handleEditSavedPage = (index) => {
+    const page = pages[index];
+    if (!page || page.isIdCardA4) return;
+    setCurrentImageUri(page.uri);
+    setCurrentImageBase64(page.base64 || null);
+    setCurrentFilter(page.filter || 'magic');
+    setRotationAngle(page.rotation || 0);
+    setWatermarkText(page.watermark || '');
+    setWatermarkFontSize(page.watermarkFontSize || 38);
+    setWatermarkOpacity(page.watermarkOpacity ?? 0.25);
+    setWatermarkRotation(page.watermarkRotation ?? -35);
+    setWatermarkColor(page.watermarkColor || '#FFFFFF');
+    setActiveSignature(page.signature ? [...page.signature] : null);
+    setSignatureStrokes(page.signature ? [...page.signature] : []);
+    setSigColor(page.sigColor || '#001F54');
+    setEditingPageIndex(index);
+    setPreviewPageIndex(null);
+    setCurrentScreen('enhance');
+  };
+
+  const handleDeletePage = (index) => {
+    setPages((prev) => {
+      const next = prev.filter((_, i) => i !== index);
+      if (previewPageIndex !== null) {
+        if (next.length === 0) {
+          setPreviewPageIndex(null);
+        } else if (previewPageIndex >= next.length) {
+          setPreviewPageIndex(next.length - 1);
+        }
+      }
+      return next;
+    });
+  };
+
+  // ==========================================
+  // ID Card Dual-Sided Mode
+  // ==========================================
+  const pickIdCardSide = async (side) => {
+    try {
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ['images'],
+        allowsEditing: false,
+        quality: 0.92,
+        base64: true
+      });
+
+      if (!result.canceled && result.assets && result.assets.length > 0) {
+        const asset = result.assets[0];
+        if (side === 'front') {
+          setIdFrontUri(asset.uri);
+          setIdFrontBase64(asset.base64 || null);
+        } else {
+          setIdBackUri(asset.uri);
+          setIdBackBase64(asset.base64 || null);
+        }
+      }
+    } catch (e) {
+      const resGallery = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: false,
+        quality: 0.92,
+        base64: true
+      });
+      if (!resGallery.canceled && resGallery.assets && resGallery.assets.length > 0) {
+        const asset = resGallery.assets[0];
+        if (side === 'front') {
+          setIdFrontUri(asset.uri);
+          setIdFrontBase64(asset.base64 || null);
+        } else {
+          setIdBackUri(asset.uri);
+          setIdBackBase64(asset.base64 || null);
+        }
+      }
+    }
+  };
+
+  const handleGenerateIdCardA4 = () => {
+    if (!idFrontUri || !idBackUri) {
+      Alert.alert('Missing Sides', 'Please capture or select both Front and Back sides.');
+      return;
+    }
+
+    const idCardPage = {
+      id: 'idcard_' + Date.now(),
+      uri: idFrontUri,
+      base64: idFrontBase64,
+      backUri: idBackUri,
+      backBase64: idBackBase64,
+      isIdCardA4: true,
+      filter: 'magic'
+    };
+
+    setPages((prev) => [...prev, idCardPage]);
+    setShowIdCardModal(false);
+    Alert.alert('ID Card Added', '1:1 Scale A4 composite generated and added to your document!');
+  };
+
+  // ==========================================
+  // Signature Pad Drawing (Multi-stroke Polyline)
+  // ==========================================
+  const sigPanResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderGrant: (evt) => {
+        const { locationX, locationY } = evt.nativeEvent;
+        currentStrokeRef.current = [{ x: Math.round(locationX), y: Math.round(locationY) }];
+        setCurrentStroke([...currentStrokeRef.current]);
+      },
+      onPanResponderMove: (evt) => {
+        const { locationX, locationY } = evt.nativeEvent;
+        currentStrokeRef.current.push({ x: Math.round(locationX), y: Math.round(locationY) });
+        setCurrentStroke([...currentStrokeRef.current]);
+      },
+      onPanResponderRelease: () => {
+        if (currentStrokeRef.current.length > 0) {
+          const completed = [...currentStrokeRef.current];
+          setSignatureStrokes((prev) => [...prev, completed]);
+          currentStrokeRef.current = [];
+          setCurrentStroke([]);
+        }
+      }
+    })
+  ).current;
+
+  const handleApplySignature = () => {
+    if (signatureStrokes.length === 0) {
+      Alert.alert('No Signature', 'Please sign on the pad first.');
+      return;
+    }
+    setActiveSignature([...signatureStrokes]);
+    setShowSignatureModal(false);
+  };
+
+  // ==========================================
+  // Multi-Page PDF Generation & Sharing (Base64 Inline)
+  // ==========================================
+  const handleExportPDF = async () => {
+    if (pages.length === 0) {
+      Alert.alert('No Pages', 'Please scan or add at least one page to export a PDF.');
+      return;
+    }
+
+    if (pages.length > 1 && !isPro) {
+      openPaywall(`Multi-Page PDF Export (${pages.length} pages)`);
+      return;
+    }
+
+    setIsExporting(true);
+    try {
+      // Convert all images to Base64 so iOS WKWebView can reliably render them in PDF
+      const processedPages = await Promise.all(
+        pages.map(async (p, idx) => {
+          const mainBase64 = await getBase64ForUri(p.uri, p.base64);
+          let backBase64 = '';
+          if (p.isIdCardA4 && p.backUri) {
+            backBase64 = await getBase64ForUri(p.backUri, p.backBase64);
+          }
+
+          return {
+            ...p,
+            base64Uri: mainBase64,
+            base64BackUri: backBase64
+          };
+        })
+      );
+
+      const pageElements = processedPages
+        .map((p, idx) => {
+          if (p.isIdCardA4) {
+            return `
+            <div style="page-break-after: always; width: 100%; height: 100vh; padding: 40px; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; font-family: -apple-system, sans-serif; background: #FFFFFF;">
+              <h2 style="color: #0F172A; margin-bottom: 8px; font-size: 22px;">IDENTIFICATION CARD - DUAL-SIDED COPY</h2>
+              <p style="color: #64748B; font-size: 13px; margin-bottom: 30px;">Actual 1:1 Scale Print Copy (ISO/IEC 7810 ID-1 Standard)</p>
+              
+              <div style="width: 480px; height: 300px; border: 2px dashed #94A3B8; border-radius: 12px; margin-bottom: 36px; overflow: hidden; position: relative;">
+                <span style="position: absolute; top: 8px; left: 12px; font-size: 11px; font-weight: bold; color: #64748B; background: rgba(255,255,255,0.85); padding: 2px 6px; border-radius: 4px;">FRONT SIDE</span>
+                <img src="${p.base64Uri}" style="width: 100%; height: 100%; object-fit: cover;" />
+              </div>
+
+              <div style="width: 480px; height: 300px; border: 2px dashed #94A3B8; border-radius: 12px; overflow: hidden; position: relative;">
+                <span style="position: absolute; top: 8px; left: 12px; font-size: 11px; font-weight: bold; color: #64748B; background: rgba(255,255,255,0.85); padding: 2px 6px; border-radius: 4px;">BACK SIDE</span>
+                <img src="${p.base64BackUri}" style="width: 100%; height: 100%; object-fit: cover;" />
+              </div>
+            </div>`;
+          }
+
+          let filterCss = 'none';
+          if (!p.filterBaked) {
+            if (p.filter === 'magic') {
+              filterCss = 'contrast(140%) brightness(108%) saturate(130%)';
+            } else if (p.filter === 'bw') {
+              filterCss = 'grayscale(100%) contrast(300%) brightness(110%)';
+            } else if (p.filter === 'bw2') {
+              filterCss = 'grayscale(100%) contrast(500%) brightness(95%)';
+            } else if (p.filter === 'grayscale') {
+              filterCss = 'grayscale(100%) contrast(125%)';
+            } else if (p.filter === 'lighten') {
+              filterCss = 'brightness(135%) contrast(115%)';
+            } else if (p.filter === 'invert') {
+              filterCss = 'invert(100%)';
+            } else if (p.filter === 'no_shadow') {
+              filterCss = 'brightness(120%) contrast(135%)';
+            }
+          }
+
+          // Embedded Vector SVG Signature
+          let signatureHtml = '';
+          if (p.signature && p.signature.length > 0) {
+            const polylines = p.signature
+              .map(
+                (stroke) =>
+                  `<polyline points="${stroke.map((pt) => `${pt.x},${pt.y}`).join(' ')}" stroke="${p.sigColor || '#001F54'}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none" />`
+              )
+              .join('');
+            signatureHtml = `
+              <svg style="position: absolute; bottom: 60px; right: 40px; width: 180px; height: 90px; z-index: 20; pointer-events: none;" viewBox="0 0 320 160">
+                ${polylines}
+              </svg>
+            `;
+          }
+
+          const rot = ((p.rotation || 0) % 360 + 360) % 360;
+          const isSideways = rot === 90 || rot === 270;
+          const effW = isSideways ? (p.height || 1400) : (p.width || 1000);
+          const effH = isSideways ? (p.width || 1000) : (p.height || 1400);
+          const isLandscapePage = effW > effH * 1.05;
+          const pageClass = isLandscapePage ? 'landscape-page' : 'portrait-page';
+          const imgSizeCss = isSideways
+            ? 'max-width: 92vh; max-height: 92vw;'
+            : 'max-width: 95%; max-height: 95%;';
+
+          return `
+          <div class="${pageClass}" style="page-break-after: always; width: 100%; height: 100vh; padding: 24px; box-sizing: border-box; display: flex; align-items: center; justify-content: center; position: relative; background: #FFFFFF; overflow: hidden;">
+            <img src="${p.base64Uri}" style="${imgSizeCss} object-fit: contain; filter: ${filterCss}; transform: rotate(${rot}deg);" />
+            ${
+              p.watermark
+                ? `<div style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%) rotate(${p.watermarkRotation || -35}deg); font-size: ${p.watermarkFontSize || 44}px; font-weight: 800; color: ${p.watermarkColor || '#64748B'}; opacity: ${p.watermarkOpacity || 0.25}; font-family: -apple-system, BlinkMacSystemFont, sans-serif; pointer-events: none; text-transform: uppercase; white-space: nowrap; z-index: 10;">${p.watermark}</div>`
+                : ''
+            }
+            ${signatureHtml}
+            <div style="position: absolute; bottom: 12px; right: 24px; font-size: 11px; color: #94A3B8; font-family: sans-serif;">Page ${idx + 1} of ${processedPages.length}</div>
+          </div>`;
+        })
+        .join('');
+
+      const htmlContent = `
+        <!DOCTYPE html>
+        <html>
+          <head>
+            <meta charset="utf-8" />
+            <title>${docTitle}</title>
+            <style>
+              body { margin: 0; padding: 0; background: #FFFFFF; }
+              @page { size: A4 portrait; margin: 0; }
+              @page portraitPage { size: A4 portrait; margin: 0; }
+              @page landscapePage { size: A4 landscape; margin: 0; }
+              .portrait-page { page: portraitPage; }
+              .landscape-page { page: landscapePage; }
+            </style>
+          </head>
+          <body>
+            ${pageElements}
+          </body>
+        </html>
+      `;
+
+      const { uri: rawPdfUri } = await Print.printToFileAsync({
+        html: htmlContent,
+        base64: false
+      });
+
+      const safeTitle = (docTitle || 'FlatScan_Document')
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'FlatScan_Document';
+      let pdfUri = rawPdfUri;
+      if (FileSystem.cacheDirectory) {
+        const namedPdfUri = `${FileSystem.cacheDirectory}${safeTitle}.pdf`;
+        try {
+          await FileSystem.copyAsync({ from: rawPdfUri, to: namedPdfUri });
+          pdfUri = namedPdfUri;
+        } catch (renameErr) {
+          pdfUri = rawPdfUri;
+        }
+      }
+
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(pdfUri, {
+          mimeType: 'application/pdf',
+          dialogTitle: `Share ${safeTitle}.pdf`,
+          UTI: 'com.adobe.pdf'
+        });
+      } else {
+        Alert.alert('PDF Created', `Saved to: ${pdfUri}`);
+      }
+    } catch (err) {
+      Alert.alert('Export Error', err.message);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  // ==========================================
+  // RENDER: FlatScan Pro One-Time Paywall Modal
+  // ==========================================
+  const renderPaywallModal = () => (
+    <Modal
+      visible={showPaywallModal}
+      animationType="slide"
+      transparent
+      onRequestClose={() => setShowPaywallModal(false)}
+    >
+      <View style={styles.modalBackdrop}>
+        <View style={[styles.modalCard, { borderWidth: 1, borderColor: '#334155' }]}>
+          {/* Header Logo + Badge */}
+          <View style={{ alignItems: 'center', marginBottom: 14 }}>
+            <Image
+              source={require('./assets/icon.png')}
+              style={{ width: 64, height: 64, borderRadius: 14, marginBottom: 10 }}
+              resizeMode="contain"
+            />
+            <View
+              style={{
+                backgroundColor: 'rgba(245, 158, 11, 0.18)',
+                borderColor: '#F59E0B',
+                borderWidth: 1,
+                paddingHorizontal: 10,
+                paddingVertical: 3,
+                borderRadius: 12,
+                marginBottom: 8
+              }}
+            >
+              <Text style={{ color: '#FBBF24', fontSize: 11, fontWeight: '800' }}>
+                PAY ONCE • OWN FOREVER • NO SUBSCRIPTION
+              </Text>
+            </View>
+            <Text style={[styles.modalTitle, { textAlign: 'center', fontSize: 22 }]}>
+              {isPro ? 'FlatScan Pro Unlocked' : 'Upgrade to FlatScan Pro'}
+            </Text>
+            {paywallFeature && !isPro ? (
+              <Text style={{ color: '#10B981', fontSize: 13, fontWeight: '600', textAlign: 'center' }}>
+                Unlock {paywallFeature} + all Pro tools
+              </Text>
+            ) : (
+              <Text style={[styles.modalSub, { textAlign: 'center', marginBottom: 4 }]}>
+                {isPro
+                  ? 'Thank you for supporting FlatScan! Every Pro feature is permanently unlocked.'
+                  : 'One simple purchase unlocks every professional scanning feature forever.'}
+              </Text>
+            )}
+          </View>
+
+          {/* Feature Checklist */}
+          <View
+            style={{
+              backgroundColor: '#0F172A',
+              borderRadius: 12,
+              padding: 14,
+              gap: 10,
+              marginBottom: 16
+            }}
+          >
+            {[
+              '✨ Smart Auto-Scan (Live Edge Detection & Straightening)',
+              '📐 AI Bent-Page Dewarping & Wrinkle/Shadow Flattening',
+              '📄 Unlimited Multi-Page PDF Exports',
+              '🎨 Pro Filters (Magic Color, B&W 2, No Shadow)',
+              '🪪 2-Sided ID Card 1:1 Scale A4 Scanner',
+              '✍️ Finger Signatures & Custom Security Watermarks',
+              '🚫 No Recurring Fees — Yours Forever'
+            ].map((item, i) => (
+              <Text key={i} style={{ color: '#E2E8F0', fontSize: 13, fontWeight: '500' }}>
+                {item}
+              </Text>
+            ))}
+          </View>
+
+          {/* Primary Purchase CTA */}
+          {!isPro && (
+            <TouchableOpacity
+              style={{
+                backgroundColor: '#10B981',
+                paddingVertical: 15,
+                borderRadius: 12,
+                alignItems: 'center',
+                marginBottom: 10
+              }}
+              disabled={isPurchasing}
+              onPress={handlePurchasePro}
+              activeOpacity={0.85}
+            >
+              {isPurchasing ? (
+                <ActivityIndicator color="#FFFFFF" />
+              ) : (
+                <Text style={{ color: '#FFFFFF', fontSize: 16, fontWeight: '800' }}>
+                  👑 Unlock Pro Forever — {proPrice}
+                </Text>
+              )}
+            </TouchableOpacity>
+          )}
+
+          {/* Restore Purchases (Required by Apple App Store Review) */}
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+            <TouchableOpacity
+              style={styles.modalCancelBtn}
+              disabled={isPurchasing}
+              onPress={handleRestorePurchases}
+            >
+              <Text style={{ color: '#94A3B8', fontSize: 13, fontWeight: '600' }}>
+                Restore Purchase
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.modalCancelBtn}
+              onPress={() => setShowPaywallModal(false)}
+            >
+              <Text style={{ color: '#CBD5E1', fontSize: 13, fontWeight: '600' }}>
+                {isPro ? 'Done' : 'Maybe Later'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+
+  // ==========================================
+  // RENDER: Screen 1 - Home Dashboard
+  // ==========================================
+  if (currentScreen === 'home') {
+    return (
+      <SafeAreaView style={styles.container} edges={['top', 'bottom', 'left', 'right']}>
+        {/* Header Bar */}
+        <View style={styles.header}>
+          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, marginRight: 8 }}>
+            <Image
+              source={require('./assets/icon.png')}
+              style={{ width: 38, height: 38, borderRadius: 9 }}
+              resizeMode="contain"
+            />
+            <View style={{ flex: 1 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <TextInput
+                  style={styles.headerTitleInput}
+                  value={docTitle}
+                  onChangeText={setDocTitle}
+                  placeholder="Document Title"
+                  placeholderTextColor="#94A3B8"
+                />
+                <Text style={{ color: '#64748B', fontSize: 12 }}>✏️</Text>
+              </View>
+              <Text style={styles.headerSub}>FlatScan • Smart Document Scanner</Text>
+            </View>
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <TouchableOpacity
+              style={[
+                styles.badgeCount,
+                {
+                  backgroundColor: isPro ? 'rgba(245, 158, 11, 0.18)' : 'rgba(16, 185, 129, 0.15)',
+                  borderWidth: 1,
+                  borderColor: isPro ? '#F59E0B' : '#10B981'
+                }
+              ]}
+              onPress={() => openPaywall('')}
+            >
+              <Text
+                style={{
+                  color: isPro ? '#FBBF24' : '#10B981',
+                  fontSize: 11,
+                  fontWeight: '700'
+                }}
+              >
+                {isPro ? '👑 PRO' : '⚡ Upgrade'}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[
+                styles.badgeCount,
+                {
+                  borderWidth: 1,
+                  borderColor: aiOnline ? '#10B981' : '#475569'
+                }
+              ]}
+              onPress={() => setShowAiSettingsModal(true)}
+            >
+              <Text
+                style={{
+                  color: aiOnline ? '#10B981' : '#94A3B8',
+                  fontSize: 11,
+                  fontWeight: '700'
+                }}
+              >
+                {aiOnline ? '● AI' : '○ AI'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        <ScrollView contentContainerStyle={styles.scrollContent}>
+          {/* Quick Action Banner */}
+          <View style={styles.bannerCard}>
+            <Text style={styles.bannerTitle}>Smart Document Capture</Text>
+            <Text style={styles.bannerDesc}>
+              Auto-edge detection, bent-page dewarping, wrinkle & shadow flattening, and multi-page PDF export.
+            </Text>
+
+            {/* Native On-Device Smart Scanner CTA (Pro Selling Point) */}
+            <TouchableOpacity
+              style={{
+                backgroundColor: '#10B981',
+                paddingVertical: 14,
+                borderRadius: 10,
+                alignItems: 'center',
+                marginBottom: 10
+              }}
+              onPress={() =>
+                requirePro('Smart Auto-Scan (Auto-Edge & Straightening)', handleSmartOnDeviceScan)
+              }
+              activeOpacity={0.85}
+            >
+              <Text style={{ color: '#FFFFFF', fontWeight: 'bold', fontSize: 15 }}>
+                ✨ Smart Auto-Scan {!isPro ? '  👑 PRO' : HAS_NATIVE_SCANNER ? '(On-Device)' : ''}
+              </Text>
+            </TouchableOpacity>
+
+            {/* Primary Action Buttons */}
+            <View style={styles.actionGrid}>
+              <TouchableOpacity
+                style={styles.primaryActionBtn}
+                onPress={handleLaunchNativeCamera}
+                activeOpacity={0.8}
+              >
+                <Text style={styles.primaryActionBtnText}>📷 Open Camera</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.secondaryActionBtn}
+                onPress={handlePickFromGallery}
+                activeOpacity={0.8}
+              >
+                <Text style={styles.secondaryActionBtnText}>🖼️ Choose Photo</Text>
+              </TouchableOpacity>
+            </View>
+
+            {/* Secondary Action Pills */}
+            <View style={styles.secondaryRow}>
+              <TouchableOpacity
+                style={styles.pillBtn}
+                onPress={handleStartInAppCamera}
+              >
+                <Text style={styles.pillBtnText}>📹 Live Scanner</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.pillBtn}
+                onPress={() => requirePro('2-Sided ID Card A4 Mode', () => setShowIdCardModal(true))}
+              >
+                <Text style={styles.pillBtnText}>
+                  🪪 ID Card {!isPro ? '👑' : ''}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.pillBtn}
+                onPress={loadSampleDocument}
+              >
+                <Text style={styles.pillBtnText}>📄 Try Sample</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          {/* Scanned Pages Section */}
+          <Text style={styles.sectionTitle}>Document Pages ({pages.length})</Text>
+
+          {pages.length === 0 ? (
+            <View style={styles.emptyState}>
+              <Text style={styles.emptyIcon}>📄</Text>
+              <Text style={styles.emptyTitle}>No Scanned Pages Yet</Text>
+              <Text style={styles.emptySub}>
+                Tap "Open Camera" to snap your first document, or choose a photo from your gallery.
+              </Text>
+            </View>
+          ) : (
+            <View style={styles.pagesGrid}>
+              {pages.map((p, idx) => (
+                <View key={p.id} style={styles.pageCard}>
+                  <TouchableOpacity
+                    activeOpacity={0.85}
+                    onPress={() => setPreviewPageIndex(idx)}
+                  >
+                    <Image source={{ uri: p.uri }} style={styles.pageThumb} resizeMode="contain" />
+                    <View
+                      style={{
+                        position: 'absolute',
+                        bottom: 8,
+                        right: 8,
+                        backgroundColor: 'rgba(15, 23, 42, 0.8)',
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: 6
+                      }}
+                    >
+                      <Text style={{ color: '#FFFFFF', fontSize: 10, fontWeight: '600' }}>
+                        👁 Preview
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+                  <View style={styles.pageCardFooter}>
+                    <TouchableOpacity onPress={() => setPreviewPageIndex(idx)}>
+                      <Text style={styles.pageNum}>Page {idx + 1}</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity onPress={() => handleDeletePage(idx)}>
+                      <Text style={styles.pageDelText}>Delete</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ))}
+            </View>
+          )}
+        </ScrollView>
+
+        {/* Sticky Export PDF Bar */}
+        <View style={styles.bottomBar}>
+          <TouchableOpacity
+            style={[styles.exportBtn, pages.length === 0 && styles.btnDisabled]}
+            disabled={pages.length === 0 || isExporting}
+            onPress={handleExportPDF}
+          >
+            {isExporting ? (
+              <ActivityIndicator color="#FFFFFF" />
+            ) : (
+              <Text style={styles.exportBtnText}>
+                📥 Export {pages.length > 1 ? 'Multi-Page ' : ''}PDF ({pages.length})
+                {pages.length > 1 && !isPro ? '  👑 PRO' : ''}
+              </Text>
+            )}
+          </TouchableOpacity>
+        </View>
+
+        {/* ID Card Modal */}
+        <Modal visible={showIdCardModal} animationType="slide" transparent>
+          <View style={styles.modalBackdrop}>
+            <View style={styles.modalCard}>
+              <Text style={styles.modalTitle}>ID Card 2-Sided Scanner</Text>
+              <Text style={styles.modalSub}>
+                Snap or pick the front and back of the ID. Both sides will be composed onto a single printable A4 page at 1:1 scale.
+              </Text>
+
+              <View style={styles.idSlotsRow}>
+                <TouchableOpacity
+                  style={styles.idSlot}
+                  onPress={() => pickIdCardSide('front')}
+                >
+                  {idFrontUri ? (
+                    <Image source={{ uri: idFrontUri }} style={styles.idSlotImg} resizeMode="cover" />
+                  ) : (
+                    <Text style={styles.idSlotText}>+ Front Side</Text>
+                  )}
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.idSlot}
+                  onPress={() => pickIdCardSide('back')}
+                >
+                  {idBackUri ? (
+                    <Image source={{ uri: idBackUri }} style={styles.idSlotImg} resizeMode="cover" />
+                  ) : (
+                    <Text style={styles.idSlotText}>+ Back Side</Text>
+                  )}
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.modalActions}>
+                <TouchableOpacity
+                  style={styles.modalCancelBtn}
+                  onPress={() => setShowIdCardModal(false)}
+                >
+                  <Text style={styles.modalCancelText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.modalConfirmBtn,
+                    (!idFrontUri || !idBackUri) && styles.btnDisabled
+                  ]}
+                  disabled={!idFrontUri || !idBackUri}
+                  onPress={handleGenerateIdCardA4}
+                >
+                  <Text style={styles.modalConfirmText}>Generate A4 Copy</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+
+        {/* Full-Screen Saved Page Preview Modal */}
+        <Modal
+          visible={previewPageIndex !== null && !!pages[previewPageIndex]}
+          animationType="fade"
+          onRequestClose={() => setPreviewPageIndex(null)}
+        >
+          {previewPageIndex !== null && pages[previewPageIndex] && (() => {
+            const page = pages[previewPageIndex];
+            const filterInfo = FILTERS.find((f) => f.id === page.filter);
+            return (
+              <SafeAreaView style={styles.container} edges={['top', 'bottom', 'left', 'right']}>
+                <StatusBar barStyle="light-content" backgroundColor="#0F172A" />
+
+                {/* Preview Header */}
+                <View style={styles.editorHeader}>
+                  <TouchableOpacity onPress={() => setPreviewPageIndex(null)}>
+                    <Text style={styles.editorNavText}>Close</Text>
+                  </TouchableOpacity>
+                  <Text style={styles.editorTitle}>
+                    Page {previewPageIndex + 1} of {pages.length}
+                  </Text>
+                  {!page.isIdCardA4 ? (
+                    <TouchableOpacity onPress={() => handleEditSavedPage(previewPageIndex)}>
+                      <Text style={styles.editorDoneText}>Edit</Text>
+                    </TouchableOpacity>
+                  ) : (
+                    <View style={{ width: 40 }} />
+                  )}
+                </View>
+
+                {/* Preview Viewport */}
+                <View
+                  style={styles.enhancePreviewBox}
+                  onLayout={(e) => {
+                    const { width, height } = e.nativeEvent.layout;
+                    if (width > 0 && height > 0) {
+                      setEnhanceBoxSize({ width, height });
+                    }
+                  }}
+                >
+                  {page.isIdCardA4 ? (
+                    <ScrollView
+                      contentContainerStyle={{
+                        flexGrow: 1,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        padding: 16,
+                        gap: 16
+                      }}
+                    >
+                      <Text style={{ color: '#94A3B8', fontSize: 12, fontWeight: '600' }}>
+                        FRONT SIDE
+                      </Text>
+                      <Image
+                        source={{ uri: page.uri }}
+                        style={{ width: SCREEN_WIDTH - 64, height: 200, borderRadius: 10 }}
+                        resizeMode="contain"
+                      />
+                      <Text style={{ color: '#94A3B8', fontSize: 12, fontWeight: '600', marginTop: 8 }}>
+                        BACK SIDE
+                      </Text>
+                      <Image
+                        source={{ uri: page.backUri }}
+                        style={{ width: SCREEN_WIDTH - 64, height: 200, borderRadius: 10 }}
+                        resizeMode="contain"
+                      />
+                    </ScrollView>
+                  ) : (() => {
+                    const pRot = ((page.rotation || 0) % 360 + 360) % 360;
+                    const pSideways = pRot === 90 || pRot === 270;
+                    const pSvgW = pSideways ? enhanceBoxSize.height : enhanceBoxSize.width;
+                    const pSvgH = pSideways ? enhanceBoxSize.width : enhanceBoxSize.height;
+                    return (
+                    <View style={{ width: '100%', height: '100%', alignItems: 'center', justifyContent: 'center' }}>
+                      <Svg
+                        width={pSvgW}
+                        height={pSvgH}
+                        style={{
+                          transform: [{ rotate: `${pRot}deg` }]
+                        }}
+                        viewBox={`0 0 ${pSvgW} ${pSvgH}`}
+                      >
+                        <Defs>
+                          <Filter id="preview_magic" colorInterpolationFilters="sRGB">
+                            <FeColorMatrix
+                              type="matrix"
+                              values="1.45 0 0 0 -0.12  0 1.45 0 0 -0.12  0 0 1.45 0 -0.12  0 0 0 1 0"
+                            />
+                          </Filter>
+                          <Filter id="preview_bw" colorInterpolationFilters="sRGB">
+                            <FeColorMatrix
+                              type="matrix"
+                              values="2.6 2.6 2.6 0 -2.2  2.6 2.6 2.6 0 -2.2  2.6 2.6 2.6 0 -2.2  0 0 0 1 0"
+                            />
+                          </Filter>
+                          <Filter id="preview_bw2" colorInterpolationFilters="sRGB">
+                            <FeColorMatrix
+                              type="matrix"
+                              values="3.6 3.6 3.6 0 -3.1  3.6 3.6 3.6 0 -3.1  3.6 3.6 3.6 0 -3.1  0 0 0 1 0"
+                            />
+                          </Filter>
+                          <Filter id="preview_grayscale" colorInterpolationFilters="sRGB">
+                            <FeColorMatrix
+                              type="matrix"
+                              values="0.299 0.587 0.114 0 0  0.299 0.587 0.114 0 0  0.299 0.587 0.114 0 0  0 0 0 1 0"
+                            />
+                          </Filter>
+                          <Filter id="preview_lighten" colorInterpolationFilters="sRGB">
+                            <FeColorMatrix
+                              type="matrix"
+                              values="1.28 0 0 0 0.16  0 1.28 0 0 0.16  0 0 1.28 0 0.16  0 0 0 1 0"
+                            />
+                          </Filter>
+                          <Filter id="preview_invert" colorInterpolationFilters="sRGB">
+                            <FeColorMatrix
+                              type="matrix"
+                              values="-1 0 0 0 1  0 -1 0 0 1  0 0 -1 0 1  0 0 0 1 0"
+                            />
+                          </Filter>
+                          <Filter id="preview_no_shadow" colorInterpolationFilters="sRGB">
+                            <FeColorMatrix
+                              type="matrix"
+                              values="1.35 -0.15 -0.15 0 0.1  -0.15 1.35 -0.15 0 0.1  -0.15 -0.15 1.35 0 0.1  0 0 0 1 0"
+                            />
+                          </Filter>
+                        </Defs>
+
+                        <SvgImage
+                          href={page.uri}
+                          width={pSvgW}
+                          height={pSvgH}
+                          preserveAspectRatio="xMidYMid meet"
+                          filter={page.filterBaked || !page.filter || page.filter === 'original' ? undefined : `url(#preview_${page.filter})`}
+                        />
+                      </Svg>
+
+                      {page.watermark ? (
+                        <View
+                          pointerEvents="none"
+                          style={[
+                            styles.watermarkOverlay,
+                            {
+                              transform: [{ rotate: `${page.watermarkRotation ?? -35}deg` }],
+                              opacity: page.watermarkOpacity ?? 0.25
+                            }
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.watermarkText,
+                              {
+                                fontSize: page.watermarkFontSize || 38,
+                                color: page.watermarkColor || '#FFFFFF'
+                              }
+                            ]}
+                          >
+                            {page.watermark}
+                          </Text>
+                        </View>
+                      ) : null}
+
+                      {page.signature && page.signature.length > 0 && (
+                        <View style={styles.signatureStampOverlay} pointerEvents="none">
+                          <Svg width={140} height={70} viewBox="0 0 320 160">
+                            {page.signature.map((stroke, i) => (
+                              <Polyline
+                                key={i}
+                                points={stroke.map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                                stroke={page.sigColor || '#001F54'}
+                                strokeWidth="4"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                fill="none"
+                              />
+                            ))}
+                          </Svg>
+                        </View>
+                      )}
+
+                      {filterInfo && (
+                        <View style={styles.filterBadge} pointerEvents="none">
+                          <Text style={styles.filterBadgeText}>
+                            {filterInfo.icon} {filterInfo.name}
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+                    );
+                  })()}
+                </View>
+
+                {/* Preview Bottom Navigation Bar */}
+                <View style={styles.cropBottomBar}>
+                  <TouchableOpacity
+                    style={[styles.cropActionBtn, previewPageIndex === 0 && styles.btnDisabled]}
+                    disabled={previewPageIndex === 0}
+                    onPress={() => setPreviewPageIndex((prev) => Math.max(0, prev - 1))}
+                  >
+                    <Text style={styles.cropActionText}>◀ Prev</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[styles.cropActionBtn, { backgroundColor: '#7F1D1D' }]}
+                    onPress={() => handleDeletePage(previewPageIndex)}
+                  >
+                    <Text style={styles.cropActionText}>Delete</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.cropActionBtn,
+                      previewPageIndex >= pages.length - 1 && styles.btnDisabled
+                    ]}
+                    disabled={previewPageIndex >= pages.length - 1}
+                    onPress={() =>
+                      setPreviewPageIndex((prev) => Math.min(pages.length - 1, prev + 1))
+                    }
+                  >
+                    <Text style={styles.cropActionText}>Next ▶</Text>
+                  </TouchableOpacity>
+                </View>
+              </SafeAreaView>
+            );
+          })()}
+        </Modal>
+
+        {/* AI Engine Settings Modal */}
+        <Modal
+          visible={showAiSettingsModal}
+          animationType="fade"
+          transparent
+          onRequestClose={() => setShowAiSettingsModal(false)}
+        >
+          <View style={styles.modalBackdrop}>
+            <View style={styles.modalCard}>
+              <Text style={styles.modalTitle}>Document Intelligence Engine</Text>
+              <Text style={styles.modalSub}>
+                Connect to your Python OpenCV engine for auto-edge snapping, curved-page dewarping, wrinkle flattening, and Magic Color.
+              </Text>
+
+              <Text style={styles.controlLabel}>
+                Engine Status: {aiOnline ? '🟢 Connected' : '🟡 Offline (Using On-Device Fallback)'}
+              </Text>
+              <Text style={styles.controlLabel}>
+                Native On-Device Scanner: {HAS_NATIVE_SCANNER ? '🟢 VisionKit / ML Kit Ready' : '🟡 Expo Go (Available in Dev/TestFlight Build)'}
+              </Text>
+
+              <Text style={styles.controlLabel}>AI Engine Server URL</Text>
+              <TextInput
+                style={styles.watermarkInput}
+                value={aiServerUrl}
+                onChangeText={setAiServerUrl}
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder="http://192.168.100.3:5000"
+                placeholderTextColor="#64748B"
+              />
+
+              <View style={styles.modalActions}>
+                <TouchableOpacity
+                  style={styles.modalCancelBtn}
+                  onPress={() => setShowAiSettingsModal(false)}
+                >
+                  <Text style={styles.modalCancelText}>Close</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.modalConfirmBtn}
+                  onPress={async () => {
+                    const ok = await checkAiHealth(aiServerUrl);
+                    Alert.alert(
+                      ok ? 'Connected!' : 'Unable to Reach Server',
+                      ok
+                        ? 'OpenCV Document Intelligence Engine is online.'
+                        : `Make sure "python app.py" is running on your PC at ${aiServerUrl}.`
+                    );
+                  }}
+                >
+                  <Text style={styles.modalConfirmText}>Test Connection</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+
+        {renderPaywallModal()}
+      </SafeAreaView>
+    );
+  }
+
+  // ==========================================
+  // RENDER: Screen 2 - Live Camera Scanner
+  // ==========================================
+  if (currentScreen === 'camera') {
+    return (
+      <View style={{ flex: 1, backgroundColor: '#000000', width: SCREEN_WIDTH, height: SCREEN_HEIGHT }}>
+        <StatusBar hidden />
+
+        {/* 1. Fullscreen CameraView with Explicit Dimensions */}
+        <CameraView
+          ref={cameraRef}
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: SCREEN_WIDTH,
+            height: SCREEN_HEIGHT
+          }}
+          facing={cameraFacing}
+          flash={cameraFlash}
+        />
+
+        {/* 2. Top Controls Bar */}
+        <View
+          style={{
+            position: 'absolute',
+            top: 54,
+            left: 20,
+            right: 20,
+            flexDirection: 'row',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            zIndex: 30
+          }}
+        >
+          <TouchableOpacity
+            style={styles.camIconBtn}
+            onPress={() => setCurrentScreen('home')}
+          >
+            <Text style={styles.camIconText}>✕</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.camIconBtn, { width: 'auto', paddingHorizontal: 16 }]}
+            onPress={handleLaunchNativeCamera}
+          >
+            <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: 'bold' }}>📸 System Cam</Text>
+          </TouchableOpacity>
+
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <TouchableOpacity
+              style={styles.camIconBtn}
+              onPress={() =>
+                setCameraFacing((prev) => (prev === 'back' ? 'front' : 'back'))
+              }
+            >
+              <Text style={styles.camIconText}>🔄</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.camIconBtn}
+              onPress={() =>
+                setCameraFlash((prev) => (prev === 'off' ? 'on' : 'off'))
+              }
+            >
+              <Text style={styles.camIconText}>
+                {cameraFlash === 'on' ? '⚡' : '🚫'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        {/* 3. Center Framing Guide */}
+        <View
+          style={{
+            position: 'absolute',
+            top: 130,
+            left: 24,
+            right: 24,
+            bottom: 170,
+            alignItems: 'center',
+            justifyContent: 'center',
+            pointerEvents: 'none',
+            zIndex: 20
+          }}
+        >
+          <View style={styles.frameCornerTL} />
+          <View style={styles.frameCornerTR} />
+          <View style={styles.frameCornerBL} />
+          <View style={styles.frameCornerBR} />
+          <Text style={styles.frameHelpText}>Align document inside the frame</Text>
+        </View>
+
+        {/* 4. Bottom Shutter Controls */}
+        <View
+          style={{
+            position: 'absolute',
+            bottom: 36,
+            left: 0,
+            right: 0,
+            alignItems: 'center',
+            zIndex: 30
+          }}
+        >
+          <TouchableOpacity
+            style={styles.shutterOuter}
+            onPress={handleCapturePhoto}
+            activeOpacity={0.7}
+          >
+            <View style={styles.shutterInner} />
+          </TouchableOpacity>
+          <Text style={{ color: '#94A3B8', fontSize: 12, marginTop: 8 }}>Tap shutter to snap</Text>
+        </View>
+      </View>
+    );
+  }
+
+  // ==========================================
+  // RENDER: Screen 3 - 4-Corner Crop Editor
+  // ==========================================
+  if (currentScreen === 'crop') {
+    return (
+      <SafeAreaView style={styles.container} edges={['top', 'bottom', 'left', 'right']}>
+        <StatusBar barStyle="light-content" backgroundColor="#0F172A" />
+
+        {/* Header */}
+        <View style={styles.editorHeader}>
+          <TouchableOpacity onPress={() => setCurrentScreen('home')}>
+            <Text style={styles.editorNavText}>Cancel</Text>
+          </TouchableOpacity>
+          <Text style={styles.editorTitle}>Adjust Corners</Text>
+          <TouchableOpacity onPress={handleConfirmCrop}>
+            <Text style={styles.editorDoneText}>Next →</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* Bounded Document Crop Viewport */}
+        <View style={styles.cropCenterArea}>
+          <View
+            style={{
+              width: CROP_BOX_W,
+              height: CROP_BOX_H,
+              backgroundColor: '#0F172A',
+              borderRadius: 12,
+              overflow: 'hidden',
+              position: 'relative'
+            }}
+          >
+            {/* 1. The Document Image with EXPLICIT pixel width & height */}
+            {currentImageUri ? (
+              <Image
+                source={{ uri: currentImageUri }}
+                style={{
+                  width: CROP_BOX_W,
+                  height: CROP_BOX_H,
+                  position: 'absolute',
+                  top: 0,
+                  left: 0
+                }}
+                resizeMode="contain"
+                onLoadStart={() => setImageLoading(true)}
+                onLoadEnd={() => setImageLoading(false)}
+              />
+            ) : null}
+
+            {imageLoading && (
+              <View style={[StyleSheet.absoluteFillObject, { alignItems: 'center', justifyContent: 'center' }]}>
+                <ActivityIndicator size="large" color="#10B981" />
+              </View>
+            )}
+
+            {/* 2. SVG Polygon overlay directly over the document */}
+            <View
+              style={{
+                width: CROP_BOX_W,
+                height: CROP_BOX_H,
+                position: 'absolute',
+                top: 0,
+                left: 0
+              }}
+              pointerEvents="none"
+            >
+              <Svg width={CROP_BOX_W} height={CROP_BOX_H}>
+                <Polygon
+                  points={`${corners[0].x},${corners[0].y} ${corners[1].x},${corners[1].y} ${corners[2].x},${corners[2].y} ${corners[3].x},${corners[3].y}`}
+                  fill="rgba(16, 185, 129, 0.22)"
+                  stroke="#10B981"
+                  strokeWidth="3.5"
+                />
+                <Line x1={corners[0].x} y1={corners[0].y} x2={corners[1].x} y2={corners[1].y} stroke="#10B981" strokeWidth="3" />
+                <Line x1={corners[1].x} y1={corners[1].y} x2={corners[2].x} y2={corners[2].y} stroke="#10B981" strokeWidth="3" />
+                <Line x1={corners[2].x} y1={corners[2].y} x2={corners[3].x} y2={corners[3].y} stroke="#10B981" strokeWidth="3" />
+                <Line x1={corners[3].x} y1={corners[3].y} x2={corners[0].x} y2={corners[0].y} stroke="#10B981" strokeWidth="3" />
+              </Svg>
+            </View>
+
+            {/* 3. 4 Draggable Handles with touch feedback */}
+            {corners.map((pt, i) => (
+              <View
+                key={i}
+                {...panResponders[i].panHandlers}
+                style={[
+                  styles.cropHandle,
+                  {
+                    left: pt.x - 22,
+                    top: pt.y - 22,
+                    backgroundColor: activeHandle === i ? '#047857' : '#10B981'
+                  }
+                ]}
+              >
+                <View style={styles.handleInnerDot} />
+              </View>
+            ))}
+          </View>
+        </View>
+
+        {/* Smart Dewarp & Wrinkle Flattening Toggles (Pro AI Features) */}
+        <View style={{ flexDirection: 'row', gap: 10, paddingHorizontal: 16, marginBottom: 4 }}>
+          <TouchableOpacity
+            style={[
+              styles.choicePill,
+              isPro && enableDewarp && styles.choicePillActive,
+              { paddingVertical: 10 }
+            ]}
+            onPress={() =>
+              requirePro('AI Bent-Page Dewarping', () => setEnableDewarp((v) => !v))
+            }
+          >
+            <Text
+              style={[
+                styles.choicePillText,
+                isPro && enableDewarp && styles.choicePillTextActive
+              ]}
+            >
+              📐 Dewarp Bent Page: {isPro ? (enableDewarp ? 'ON' : 'OFF') : '👑 PRO'}
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[
+              styles.choicePill,
+              isPro && enableFlattenWrinkles && styles.choicePillActive,
+              { paddingVertical: 10 }
+            ]}
+            onPress={() =>
+              requirePro('AI Wrinkle & Shadow Flattening', () =>
+                setEnableFlattenWrinkles((v) => !v)
+              )
+            }
+          >
+            <Text
+              style={[
+                styles.choicePillText,
+                isPro && enableFlattenWrinkles && styles.choicePillTextActive
+              ]}
+            >
+              📄 Flatten Wrinkles: {isPro ? (enableFlattenWrinkles ? 'ON' : 'OFF') : '👑 PRO'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* Bottom Actions */}
+        <View style={styles.cropBottomBar}>
+          <TouchableOpacity
+            style={styles.cropActionBtn}
+            onPress={() =>
+              requirePro('AI Auto-Edge Detection', () =>
+                runAutoDetectCorners(
+                  rawImageUri || currentImageUri,
+                  rawImageBase64 || currentImageBase64,
+                  rawImageSize.width,
+                  rawImageSize.height
+                )
+              )
+            }
+            disabled={isAiProcessing}
+          >
+            <Text style={styles.cropActionText}>
+              ✨ Auto Detect {!isPro ? '👑' : ''}
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.cropActionBtn}
+            onPress={handleSelectAllCrop}
+            disabled={isAiProcessing}
+          >
+            <Text style={styles.cropActionText}>Select All</Text>
+          </TouchableOpacity>
+        </View>
+
+        {isAiProcessing && (
+          <View
+            style={[
+              StyleSheet.absoluteFillObject,
+              {
+                backgroundColor: 'rgba(15, 23, 42, 0.78)',
+                alignItems: 'center',
+                justifyContent: 'center',
+                zIndex: 100
+              }
+            ]}
+          >
+            <ActivityIndicator size="large" color="#10B981" />
+            <Text style={{ color: '#FFFFFF', fontSize: 15, fontWeight: '600', marginTop: 12 }}>
+              {aiStatusText || 'Processing document...'}
+            </Text>
+          </View>
+        )}
+      </SafeAreaView>
+    );
+  }
+
+  // ==========================================
+  // RENDER: Screen 4 - Enhancement & Filter Studio
+  // ==========================================
+  if (currentScreen === 'enhance') {
+    return (
+      <SafeAreaView style={styles.container} edges={['top', 'bottom', 'left', 'right']}>
+        <StatusBar barStyle="light-content" backgroundColor="#0F172A" />
+
+        {/* Header */}
+        <View style={styles.editorHeader}>
+          <TouchableOpacity
+            onPress={() => {
+              if (rawImageUri) {
+                setCurrentImageUri(rawImageUri);
+                setCurrentImageBase64(rawImageBase64);
+                setFilterAppliedOnServer(false);
+              }
+              setCurrentScreen('crop');
+            }}
+          >
+            <Text style={styles.editorNavText}>Re-Crop</Text>
+          </TouchableOpacity>
+          <Text style={styles.editorTitle}>Enhance Page</Text>
+          <TouchableOpacity onPress={handleSavePage}>
+            <Text style={styles.editorDoneText}>Save ✓</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* Document Preview Viewport with Real-time Filter Processing */}
+        <View
+          style={styles.enhancePreviewBox}
+          onLayout={(e) => {
+            const { width, height } = e.nativeEvent.layout;
+            if (width > 0 && height > 0) {
+              setEnhanceBoxSize({ width, height });
+            }
+          }}
+        >
+          {currentImageUri && (() => {
+            const eRot = ((rotationAngle || 0) % 360 + 360) % 360;
+            const eSideways = eRot === 90 || eRot === 270;
+            const eSvgW = eSideways ? enhanceBoxSize.height : enhanceBoxSize.width;
+            const eSvgH = eSideways ? enhanceBoxSize.width : enhanceBoxSize.height;
+            return (
+            <View style={{ width: '100%', height: '100%', alignItems: 'center', justifyContent: 'center' }}>
+              {/* Native SVG Filter Pipeline */}
+              <Svg
+                width={eSvgW}
+                height={eSvgH}
+                style={{
+                  transform: [{ rotate: `${eRot}deg` }]
+                }}
+                viewBox={`0 0 ${eSvgW} ${eSvgH}`}
+              >
+                <Defs>
+                  {/* Magic Color Filter: Removes background yellowing, sharpens dark text, boosts saturation */}
+                  <Filter id="magic" colorInterpolationFilters="sRGB">
+                    <FeColorMatrix
+                      type="matrix"
+                      values="
+                        1.45  0     0     0  -0.12
+                        0     1.45  0     0  -0.12
+                        0     0     1.45  0  -0.12
+                        0     0     0     1   0"
+                    />
+                  </Filter>
+
+                  {/* B&W Filter: High-contrast document thresholding */}
+                  <Filter id="bw" colorInterpolationFilters="sRGB">
+                    <FeColorMatrix
+                      type="matrix"
+                      values="
+                        2.6  2.6  2.6  0  -2.2
+                        2.6  2.6  2.6  0  -2.2
+                        2.6  2.6  2.6  0  -2.2
+                        0    0    0    1   0"
+                    />
+                  </Filter>
+
+                  {/* B&W 2 Filter: Deep black ink enhancement */}
+                  <Filter id="bw2" colorInterpolationFilters="sRGB">
+                    <FeColorMatrix
+                      type="matrix"
+                      values="
+                        3.6  3.6  3.6  0  -3.1
+                        3.6  3.6  3.6  0  -3.1
+                        3.6  3.6  3.6  0  -3.1
+                        0    0    0    1   0"
+                    />
+                  </Filter>
+
+                  {/* Grayscale Filter: Neutral 256-level luminance */}
+                  <Filter id="grayscale" colorInterpolationFilters="sRGB">
+                    <FeColorMatrix
+                      type="matrix"
+                      values="
+                        0.299  0.587  0.114  0  0
+                        0.299  0.587  0.114  0  0
+                        0.299  0.587  0.114  0  0
+                        0      0      0      1  0"
+                    />
+                  </Filter>
+
+                  {/* Lighten Filter: Lifts shadows and brightens background */}
+                  <Filter id="lighten" colorInterpolationFilters="sRGB">
+                    <FeColorMatrix
+                      type="matrix"
+                      values="
+                        1.28  0     0     0   0.16
+                        0     1.28  0     0   0.16
+                        0     0     1.28  0   0.16
+                        0     0     0     1   0"
+                    />
+                  </Filter>
+
+                  {/* Invert Filter: Dark mode inverse */}
+                  <Filter id="invert" colorInterpolationFilters="sRGB">
+                    <FeColorMatrix
+                      type="matrix"
+                      values="
+                        -1   0   0  0  1
+                         0  -1   0  0  1
+                         0   0  -1  0  1
+                         0   0   0  1  0"
+                    />
+                  </Filter>
+
+                  {/* No Shadow Filter: Peripheral shadow reduction */}
+                  <Filter id="no_shadow" colorInterpolationFilters="sRGB">
+                    <FeColorMatrix
+                      type="matrix"
+                      values="
+                        1.35 -0.15 -0.15 0  0.1
+                       -0.15  1.35 -0.15 0  0.1
+                       -0.15 -0.15  1.35 0  0.1
+                        0     0     0    1  0"
+                    />
+                  </Filter>
+                </Defs>
+
+                <SvgImage
+                  href={currentImageUri}
+                  width={eSvgW}
+                  height={eSvgH}
+                  preserveAspectRatio="xMidYMid meet"
+                  filter={filterAppliedOnServer || currentFilter === 'original' ? undefined : `url(#${currentFilter})`}
+                />
+              </Svg>
+
+              {/* Watermark Overlay Preview */}
+              {watermarkText ? (
+                <View
+                  pointerEvents="none"
+                  style={[
+                    styles.watermarkOverlay,
+                    {
+                      transform: [{ rotate: `${watermarkRotation}deg` }],
+                      opacity: watermarkOpacity
+                    }
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.watermarkText,
+                      {
+                        fontSize: watermarkFontSize,
+                        color: watermarkColor
+                      }
+                    ]}
+                  >
+                    {watermarkText}
+                  </Text>
+                </View>
+              ) : null}
+
+              {/* Active Signature Stamp Preview */}
+              {activeSignature && activeSignature.length > 0 && (
+                <View style={styles.signatureStampOverlay}>
+                  <Svg width={140} height={70} viewBox="0 0 320 160">
+                    {activeSignature.map((stroke, i) => (
+                      <Polyline
+                        key={i}
+                        points={stroke.map((p) => `${p.x},${p.y}`).join(' ')}
+                        stroke={sigColor}
+                        strokeWidth="4"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        fill="none"
+                      />
+                    ))}
+                  </Svg>
+                  <TouchableOpacity
+                    style={styles.sigRemoveBtn}
+                    onPress={() => setActiveSignature(null)}
+                  >
+                    <Text style={styles.sigRemoveText}>✕</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+
+              {/* Active Filter Pill Badge */}
+              <View style={styles.filterBadge} pointerEvents="none">
+                <Text style={styles.filterBadgeText}>
+                  {FILTERS.find((f) => f.id === currentFilter)?.icon}{' '}
+                  {FILTERS.find((f) => f.id === currentFilter)?.name}
+                </Text>
+              </View>
+            </View>
+            );
+          })()}
+        </View>
+
+        {/* Tools Row: Flatten, Rotate, Signature, Watermark */}
+        <View style={styles.toolsRow}>
+          <TouchableOpacity
+            style={styles.toolBtn}
+            onPress={() =>
+              requirePro('AI Dewarp & Wrinkle Flattening', handleAiDewarpCurrent)
+            }
+            disabled={isAiProcessing}
+          >
+            <Text style={styles.toolBtnText}>
+              ✨ Flatten {!isPro ? '👑' : ''}
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.toolBtn}
+            onPress={() => setRotationAngle((prev) => (prev + 90) % 360)}
+          >
+            <Text style={styles.toolBtnText}>🔄 Rotate</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.toolBtn, activeSignature && styles.toolBtnActive]}
+            onPress={() => requirePro('Finger Signature Stamping', () => setShowSignatureModal(true))}
+          >
+            <Text style={styles.toolBtnText}>
+              ✍️ Sign {activeSignature ? '✓' : !isPro ? '👑' : ''}
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.toolBtn, watermarkText ? styles.toolBtnActive : null]}
+            onPress={() => requirePro('Custom Security Watermarks', () => setShowWatermarkModal(true))}
+          >
+            <Text style={styles.toolBtnText}>
+              🔒 Mark {watermarkText ? '✓' : !isPro ? '👑' : ''}
+            </Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* Filter Carousel */}
+        <View style={styles.filterCarousel}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+            {FILTERS.map((f) => (
+              <TouchableOpacity
+                key={f.id}
+                style={[
+                  styles.filterCard,
+                  currentFilter === f.id && styles.filterCardActive
+                ]}
+                onPress={() => handleSelectFilter(f.id)}
+                disabled={isAiProcessing}
+              >
+                <View style={styles.filterCardIcon}>
+                  <Text style={{ fontSize: 20 }}>{f.icon}</Text>
+                </View>
+                <Text
+                  style={[
+                    styles.filterName,
+                    currentFilter === f.id && styles.filterNameActive
+                  ]}
+                >
+                  {f.name}
+                </Text>
+                {f.pro && !isPro && (
+                  <View
+                    style={{
+                      position: 'absolute',
+                      top: 4,
+                      right: 4,
+                      backgroundColor: '#F59E0B',
+                      paddingHorizontal: 4,
+                      paddingVertical: 1,
+                      borderRadius: 4
+                    }}
+                  >
+                    <Text style={{ color: '#0F172A', fontSize: 8, fontWeight: '800' }}>PRO</Text>
+                  </View>
+                )}
+              </TouchableOpacity>
+            ))}
+          </ScrollView>
+        </View>
+
+        {isAiProcessing && (
+          <View
+            style={[
+              StyleSheet.absoluteFillObject,
+              {
+                backgroundColor: 'rgba(15, 23, 42, 0.78)',
+                alignItems: 'center',
+                justifyContent: 'center',
+                zIndex: 100
+              }
+            ]}
+          >
+            <ActivityIndicator size="large" color="#10B981" />
+            <Text style={{ color: '#FFFFFF', fontSize: 15, fontWeight: '600', marginTop: 12 }}>
+              {aiStatusText || 'Enhancing document...'}
+            </Text>
+          </View>
+        )}
+
+        {/* Watermark Editor Modal (Fully Customizable) */}
+        <Modal visible={showWatermarkModal} animationType="slide" transparent>
+          <View style={styles.modalBackdrop}>
+            <View style={styles.modalCard}>
+              <Text style={styles.modalTitle}>Security Watermark</Text>
+              <Text style={styles.modalSub}>
+                Customize watermark text, font size, opacity, and angle.
+              </Text>
+
+              {/* Text Input */}
+              <Text style={styles.controlLabel}>Watermark Text</Text>
+              <TextInput
+                style={styles.watermarkInput}
+                value={watermarkText}
+                onChangeText={setWatermarkText}
+                placeholder="e.g. CONFIDENTIAL / OFFICIAL USE"
+                placeholderTextColor="#64748B"
+              />
+
+              {/* Font Size Selector */}
+              <Text style={styles.controlLabel}>Font Size ({watermarkFontSize}px)</Text>
+              <View style={styles.pillRow}>
+                {[24, 34, 44, 56, 70].map((sz) => (
+                  <TouchableOpacity
+                    key={sz}
+                    style={[
+                      styles.choicePill,
+                      watermarkFontSize === sz && styles.choicePillActive
+                    ]}
+                    onPress={() => setWatermarkFontSize(sz)}
+                  >
+                    <Text
+                      style={[
+                        styles.choicePillText,
+                        watermarkFontSize === sz && styles.choicePillTextActive
+                      ]}
+                    >
+                      {sz}px
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              {/* Opacity Selector */}
+              <Text style={styles.controlLabel}>
+                Opacity ({Math.round(watermarkOpacity * 100)}%)
+              </Text>
+              <View style={styles.pillRow}>
+                {[0.15, 0.25, 0.4, 0.65].map((op) => (
+                  <TouchableOpacity
+                    key={op}
+                    style={[
+                      styles.choicePill,
+                      watermarkOpacity === op && styles.choicePillActive
+                    ]}
+                    onPress={() => setWatermarkOpacity(op)}
+                  >
+                    <Text
+                      style={[
+                        styles.choicePillText,
+                        watermarkOpacity === op && styles.choicePillTextActive
+                      ]}
+                    >
+                      {Math.round(op * 100)}%
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              {/* Rotation Selector */}
+              <Text style={styles.controlLabel}>Angle ({watermarkRotation}°)</Text>
+              <View style={styles.pillRow}>
+                {[-45, -30, 0, 45].map((ang) => (
+                  <TouchableOpacity
+                    key={ang}
+                    style={[
+                      styles.choicePill,
+                      watermarkRotation === ang && styles.choicePillActive
+                    ]}
+                    onPress={() => setWatermarkRotation(ang)}
+                  >
+                    <Text
+                      style={[
+                        styles.choicePillText,
+                        watermarkRotation === ang && styles.choicePillTextActive
+                      ]}
+                    >
+                      {ang === 0 ? '0° Flat' : `${ang}°`}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              {/* Live Mini Preview inside Modal */}
+              <View style={styles.watermarkMiniPreview}>
+                <Text
+                  style={{
+                    color: watermarkColor,
+                    fontSize: Math.min(watermarkFontSize * 0.55, 26),
+                    fontWeight: 'bold',
+                    opacity: watermarkOpacity,
+                    transform: [{ rotate: `${watermarkRotation}deg` }],
+                    textTransform: 'uppercase'
+                  }}
+                  numberOfLines={1}
+                >
+                  {watermarkText || 'SAMPLE WATERMARK'}
+                </Text>
+              </View>
+
+              <View style={styles.modalActions}>
+                <TouchableOpacity
+                  style={styles.modalCancelBtn}
+                  onPress={() => {
+                    setWatermarkText('');
+                    setShowWatermarkModal(false);
+                  }}
+                >
+                  <Text style={styles.modalCancelText}>Remove</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.modalConfirmBtn}
+                  onPress={() => setShowWatermarkModal(false)}
+                >
+                  <Text style={styles.modalConfirmText}>Apply Watermark</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+
+        {/* Signature Pad Modal (Smooth Multi-stroke Polyline) */}
+        <Modal
+          visible={showSignatureModal}
+          animationType="slide"
+          transparent
+          onRequestClose={() => setShowSignatureModal(false)}
+        >
+          <View style={styles.modalBackdrop}>
+            <View style={[styles.modalCard, { width: SCREEN_WIDTH - 24 }]}>
+              <Text style={styles.modalTitle}>Sign with Finger</Text>
+              <Text style={styles.modalSub}>
+                Draw your signature smoothly below. Multi-stroke dots and curves supported.
+              </Text>
+
+              {/* Ink Color Picker */}
+              <View style={{ flexDirection: 'row', gap: 10, marginBottom: 12, alignItems: 'center' }}>
+                <Text style={{ color: '#94A3B8', fontSize: 13, marginRight: 4 }}>Ink:</Text>
+                {[
+                  { id: '#001F54', name: 'Blue Ink' },
+                  { id: '#000000', name: 'Black Ink' },
+                  { id: '#DC2626', name: 'Red Ink' }
+                ].map((c) => (
+                  <TouchableOpacity
+                    key={c.id}
+                    style={[
+                      styles.choicePill,
+                      sigColor === c.id && { backgroundColor: c.id, borderColor: '#FFFFFF', borderWidth: 1 }
+                    ]}
+                    onPress={() => setSigColor(c.id)}
+                  >
+                    <Text style={[styles.choicePillText, { color: sigColor === c.id ? '#FFFFFF' : '#94A3B8' }]}>
+                      {c.name}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              {/* Signature Pad Canvas */}
+              <View style={styles.sigPadBox} {...sigPanResponder.panHandlers}>
+                <Svg style={StyleSheet.absoluteFillObject}>
+                  {/* Baseline guide line */}
+                  <Line x1="20" y1="130" x2={SCREEN_WIDTH - 64} y2="130" stroke="#E2E8F0" strokeWidth="1.5" strokeDasharray="6 4" />
+                  
+                  {/* Completed Strokes */}
+                  {signatureStrokes.map((stroke, i) => (
+                    <Polyline
+                      key={`done_${i}`}
+                      points={stroke.map((p) => `${p.x},${p.y}`).join(' ')}
+                      stroke={sigColor}
+                      strokeWidth="3.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      fill="none"
+                    />
+                  ))}
+
+                  {/* Active Live Stroke */}
+                  {currentStroke.length > 0 && (
+                    <Polyline
+                      points={currentStroke.map((p) => `${p.x},${p.y}`).join(' ')}
+                      stroke={sigColor}
+                      strokeWidth="3.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      fill="none"
+                    />
+                  )}
+                </Svg>
+              </View>
+
+              <View style={[styles.modalActions, { justifyContent: 'space-between', alignItems: 'center' }]}>
+                <TouchableOpacity
+                  style={styles.modalCancelBtn}
+                  onPress={() => {
+                    currentStrokeRef.current = [];
+                    setCurrentStroke([]);
+                    setShowSignatureModal(false);
+                  }}
+                >
+                  <Text style={styles.modalCancelText}>Cancel</Text>
+                </TouchableOpacity>
+
+                <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                  <TouchableOpacity
+                    style={styles.modalCancelBtn}
+                    onPress={() => {
+                      currentStrokeRef.current = [];
+                      setCurrentStroke([]);
+                      setSignatureStrokes([]);
+                    }}
+                  >
+                    <Text style={styles.modalCancelText}>Clear</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.modalConfirmBtn}
+                    onPress={handleApplySignature}
+                  >
+                    <Text style={styles.modalConfirmText}>Apply</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            </View>
+          </View>
+        </Modal>
+
+        {/* AI Engine Settings Modal */}
+        <Modal
+          visible={showAiSettingsModal}
+          animationType="fade"
+          transparent
+          onRequestClose={() => setShowAiSettingsModal(false)}
+        >
+          <View style={styles.modalBackdrop}>
+            <View style={styles.modalCard}>
+              <Text style={styles.modalTitle}>Document Intelligence Engine</Text>
+              <Text style={styles.modalSub}>
+                Connect to your Python OpenCV engine for auto-edge snapping, curved-page dewarping, wrinkle flattening, and Magic Color.
+              </Text>
+
+              <Text style={styles.controlLabel}>
+                Engine Status: {aiOnline ? '🟢 Connected' : '🟡 Offline (Using On-Device Fallback)'}
+              </Text>
+              <Text style={styles.controlLabel}>
+                Native On-Device Scanner: {HAS_NATIVE_SCANNER ? '🟢 VisionKit / ML Kit Ready' : '🟡 Expo Go (Available in Dev/TestFlight Build)'}
+              </Text>
+
+              <Text style={styles.controlLabel}>AI Engine Server URL</Text>
+              <TextInput
+                style={styles.watermarkInput}
+                value={aiServerUrl}
+                onChangeText={setAiServerUrl}
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder="http://192.168.100.3:5000"
+                placeholderTextColor="#64748B"
+              />
+
+              <View style={styles.modalActions}>
+                <TouchableOpacity
+                  style={styles.modalCancelBtn}
+                  onPress={() => setShowAiSettingsModal(false)}
+                >
+                  <Text style={styles.modalCancelText}>Close</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.modalConfirmBtn}
+                  onPress={async () => {
+                    const ok = await checkAiHealth(aiServerUrl);
+                    Alert.alert(
+                      ok ? 'Connected!' : 'Unable to Reach Server',
+                      ok
+                        ? 'OpenCV Document Intelligence Engine is online.'
+                        : `Make sure "python app.py" is running on your PC at ${aiServerUrl}.`
+                    );
+                  }}
+                >
+                  <Text style={styles.modalConfirmText}>Test Connection</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+
+        {renderPaywallModal()}
+      </SafeAreaView>
+    );
+  }
+
+  return null;
 }
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#fff',
+    backgroundColor: '#0F172A'
+  },
+  header: {
+    height: 64,
+    backgroundColor: '#0F172A',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 20,
+    borderBottomWidth: 1,
+    borderBottomColor: '#1E293B'
+  },
+  headerTitleInput: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: 'bold',
+    padding: 0
+  },
+  headerSub: {
+    color: '#10B981',
+    fontSize: 11,
+    fontWeight: '600'
+  },
+  badgeCount: {
+    backgroundColor: '#1E293B',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 12
+  },
+  badgeCountText: {
+    color: '#94A3B8',
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  scrollContent: {
+    padding: 16,
+    paddingBottom: 100
+  },
+  bannerCard: {
+    backgroundColor: '#1E293B',
+    borderRadius: 16,
+    padding: 18,
+    marginBottom: 20
+  },
+  bannerTitle: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: 'bold',
+    marginBottom: 6
+  },
+  bannerDesc: {
+    color: '#94A3B8',
+    fontSize: 13,
+    lineHeight: 18,
+    marginBottom: 16
+  },
+  actionGrid: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 12
+  },
+  primaryActionBtn: {
+    flex: 1,
+    backgroundColor: '#059669',
+    paddingVertical: 14,
+    borderRadius: 10,
+    alignItems: 'center',
+    elevation: 3,
+    shadowColor: '#059669',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 4
+  },
+  primaryActionBtnText: {
+    color: '#FFFFFF',
+    fontWeight: 'bold',
+    fontSize: 15
+  },
+  secondaryActionBtn: {
+    flex: 1,
+    backgroundColor: '#334155',
+    paddingVertical: 14,
+    borderRadius: 10,
+    alignItems: 'center'
+  },
+  secondaryActionBtnText: {
+    color: '#FFFFFF',
+    fontWeight: 'bold',
+    fontSize: 15
+  },
+  secondaryRow: {
+    flexDirection: 'row',
+    gap: 8
+  },
+  pillBtn: {
+    flex: 1,
+    backgroundColor: '#0F172A',
+    paddingVertical: 10,
+    borderRadius: 8,
+    alignItems: 'center'
+  },
+  pillBtnText: {
+    color: '#10B981',
+    fontWeight: '600',
+    fontSize: 12
+  },
+  sectionTitle: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: 'bold',
+    marginBottom: 12
+  },
+  emptyState: {
+    backgroundColor: '#1E293B',
+    borderRadius: 14,
+    padding: 36,
     alignItems: 'center',
     justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: '#334155',
+    borderStyle: 'dashed'
   },
+  emptyIcon: {
+    fontSize: 44,
+    marginBottom: 12
+  },
+  emptyTitle: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: 'bold',
+    marginBottom: 6
+  },
+  emptySub: {
+    color: '#64748B',
+    fontSize: 13,
+    textAlign: 'center',
+    lineHeight: 18
+  },
+  pagesGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 12
+  },
+  pageCard: {
+    width: (SCREEN_WIDTH - 44) / 2,
+    backgroundColor: '#1E293B',
+    borderRadius: 12,
+    overflow: 'hidden'
+  },
+  pageThumb: {
+    width: '100%',
+    height: 180,
+    backgroundColor: '#0F172A'
+  },
+  pageCardFooter: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    padding: 10
+  },
+  pageNum: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: 'bold'
+  },
+  pageDelText: {
+    color: '#EF4444',
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  bottomBar: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    backgroundColor: '#0F172A',
+    padding: 16,
+    borderTopWidth: 1,
+    borderTopColor: '#1E293B'
+  },
+  exportBtn: {
+    backgroundColor: '#10B981',
+    paddingVertical: 16,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  exportBtnText: {
+    color: '#FFFFFF',
+    fontWeight: 'bold',
+    fontSize: 15
+  },
+  btnDisabled: {
+    opacity: 0.4
+  },
+
+  // Camera Styles
+  camIconBtn: {
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(0,0,0,0.65)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minWidth: 44,
+    paddingHorizontal: 10
+  },
+  camIconText: {
+    color: '#FFFFFF',
+    fontSize: 20,
+    fontWeight: 'bold'
+  },
+  frameCornerTL: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    width: 36,
+    height: 36,
+    borderTopWidth: 4,
+    borderLeftWidth: 4,
+    borderColor: '#10B981'
+  },
+  frameCornerTR: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    width: 36,
+    height: 36,
+    borderTopWidth: 4,
+    borderRightWidth: 4,
+    borderColor: '#10B981'
+  },
+  frameCornerBL: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    width: 36,
+    height: 36,
+    borderBottomWidth: 4,
+    borderLeftWidth: 4,
+    borderColor: '#10B981'
+  },
+  frameCornerBR: {
+    position: 'absolute',
+    bottom: 0,
+    right: 0,
+    width: 36,
+    height: 36,
+    borderBottomWidth: 4,
+    borderRightWidth: 4,
+    borderColor: '#10B981'
+  },
+  frameHelpText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 16
+  },
+  shutterOuter: {
+    width: 78,
+    height: 78,
+    borderRadius: 39,
+    borderWidth: 4,
+    borderColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  shutterInner: {
+    width: 62,
+    height: 62,
+    borderRadius: 31,
+    backgroundColor: '#10B981'
+  },
+
+  // Crop View Styles
+  editorHeader: {
+    height: 56,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    borderBottomWidth: 1,
+    borderBottomColor: '#1E293B'
+  },
+  editorNavText: {
+    color: '#94A3B8',
+    fontSize: 15
+  },
+  editorTitle: {
+    color: '#FFFFFF',
+    fontSize: 17,
+    fontWeight: 'bold'
+  },
+  editorDoneText: {
+    color: '#10B981',
+    fontSize: 15,
+    fontWeight: 'bold'
+  },
+  cropCenterArea: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 16
+  },
+  cropHandle: {
+    position: 'absolute',
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    borderWidth: 3,
+    borderColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+    elevation: 8,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.4,
+    shadowRadius: 4
+  },
+  handleInnerDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: '#FFFFFF'
+  },
+  cropBottomBar: {
+    flexDirection: 'row',
+    justifyContent: 'space-around',
+    padding: 16
+  },
+  cropActionBtn: {
+    paddingVertical: 12,
+    paddingHorizontal: 28,
+    backgroundColor: '#1E293B',
+    borderRadius: 8
+  },
+  cropActionText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '600'
+  },
+
+  // Enhance Styles
+  enhancePreviewBox: {
+    flex: 1,
+    margin: 16,
+    backgroundColor: '#0F172A',
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+    position: 'relative'
+  },
+  filterBadge: {
+    position: 'absolute',
+    bottom: 12,
+    left: 12,
+    backgroundColor: 'rgba(15, 23, 42, 0.85)',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#10B981'
+  },
+  filterBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: 'bold'
+  },
+  watermarkOverlay: {
+    position: 'absolute',
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  watermarkText: {
+    fontWeight: 'bold',
+    textTransform: 'uppercase'
+  },
+  signatureStampOverlay: {
+    position: 'absolute',
+    bottom: 16,
+    right: 16,
+    backgroundColor: 'rgba(255, 255, 255, 0.92)',
+    padding: 6,
+    borderRadius: 8,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 4,
+    elevation: 4
+  },
+  sigRemoveBtn: {
+    position: 'absolute',
+    top: -6,
+    right: -6,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: '#EF4444',
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  sigRemoveText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: 'bold'
+  },
+  toolsRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-around',
+    paddingHorizontal: 16,
+    paddingVertical: 8
+  },
+  toolBtn: {
+    backgroundColor: '#1E293B',
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    borderRadius: 8
+  },
+  toolBtnActive: {
+    borderColor: '#10B981',
+    borderWidth: 1
+  },
+  toolBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '600'
+  },
+  filterCarousel: {
+    height: 90,
+    paddingVertical: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#1E293B'
+  },
+  filterCard: {
+    width: 74,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginHorizontal: 6,
+    borderRadius: 8,
+    backgroundColor: '#1E293B',
+    paddingVertical: 8
+  },
+  filterCardActive: {
+    backgroundColor: '#059669',
+    borderWidth: 1,
+    borderColor: '#10B981'
+  },
+  filterCardIcon: {
+    marginBottom: 4
+  },
+  filterName: {
+    color: '#94A3B8',
+    fontSize: 11,
+    fontWeight: '600'
+  },
+  filterNameActive: {
+    color: '#FFFFFF',
+    fontWeight: 'bold'
+  },
+
+  // Modal Styles
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.75)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20
+  },
+  modalCard: {
+    width: '100%',
+    backgroundColor: '#1E293B',
+    borderRadius: 16,
+    padding: 20
+  },
+  modalTitle: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: 'bold',
+    marginBottom: 6
+  },
+  modalSub: {
+    color: '#94A3B8',
+    fontSize: 13,
+    lineHeight: 18,
+    marginBottom: 16
+  },
+  controlLabel: {
+    color: '#CBD5E1',
+    fontSize: 12,
+    fontWeight: '600',
+    marginBottom: 6,
+    marginTop: 8
+  },
+  watermarkInput: {
+    backgroundColor: '#0F172A',
+    color: '#FFFFFF',
+    borderRadius: 8,
+    padding: 12,
+    fontSize: 15,
+    borderWidth: 1,
+    borderColor: '#334155'
+  },
+  pillRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 6
+  },
+  choicePill: {
+    flex: 1,
+    backgroundColor: '#0F172A',
+    paddingVertical: 8,
+    borderRadius: 6,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#334155'
+  },
+  choicePillActive: {
+    backgroundColor: '#059669',
+    borderColor: '#10B981'
+  },
+  choicePillText: {
+    color: '#94A3B8',
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  choicePillTextActive: {
+    color: '#FFFFFF',
+    fontWeight: 'bold'
+  },
+  watermarkMiniPreview: {
+    height: 70,
+    backgroundColor: '#0F172A',
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#334155',
+    marginVertical: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden'
+  },
+  idSlotsRow: {
+    flexDirection: 'row',
+    gap: 12,
+    marginBottom: 20
+  },
+  idSlot: {
+    flex: 1,
+    height: 120,
+    backgroundColor: '#0F172A',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#334155',
+    borderStyle: 'dashed',
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden'
+  },
+  idSlotImg: {
+    width: '100%',
+    height: '100%'
+  },
+  idSlotText: {
+    color: '#10B981',
+    fontSize: 13,
+    fontWeight: '600'
+  },
+  sigPadBox: {
+    height: 200,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 10,
+    marginBottom: 16,
+    overflow: 'hidden',
+    position: 'relative'
+  },
+  modalActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 12,
+    marginTop: 8
+  },
+  modalCancelBtn: {
+    paddingVertical: 10,
+    paddingHorizontal: 16
+  },
+  modalCancelText: {
+    color: '#94A3B8',
+    fontSize: 14
+  },
+  modalConfirmBtn: {
+    backgroundColor: '#10B981',
+    paddingVertical: 10,
+    paddingHorizontal: 20,
+    borderRadius: 8
+  },
+  modalConfirmText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: 'bold'
+  }
 });
