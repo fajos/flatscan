@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   StyleSheet,
   Text,
@@ -15,8 +15,10 @@ import {
   ActivityIndicator,
   NativeModules,
   TurboModuleRegistry,
-  Linking
+  Linking,
+  useColorScheme
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import Constants from 'expo-constants';
 import { CameraView, useCameraPermissions } from 'expo-camera';
@@ -147,18 +149,92 @@ function ProLockBadge({ compact = false }) {
   );
 }
 
+const THEME_STORAGE_KEY = '@flatscan_theme_v1';
+
+const THEMES = {
+  dark: {
+    mode: 'dark',
+    statusBar: 'light-content',
+    bg: '#0F172A',
+    surface: '#1E293B',
+    surfaceAlt: '#334155',
+    inputBg: '#0F172A',
+    border: '#1E293B',
+    borderStrong: '#334155',
+    text: '#FFFFFF',
+    textSecondary: '#CBD5E1',
+    textMuted: '#94A3B8',
+    textSubtle: '#64748B',
+    secondaryBtnBg: '#334155',
+    secondaryBtnText: '#FFFFFF',
+    accent: '#10B981',
+    accentDark: '#059669',
+    modalBackdrop: 'rgba(0,0,0,0.75)',
+    cardShadow: 0
+  },
+  light: {
+    mode: 'light',
+    statusBar: 'dark-content',
+    bg: '#F8FAFC',
+    surface: '#FFFFFF',
+    surfaceAlt: '#E2E8F0',
+    inputBg: '#F1F5F9',
+    border: '#E2E8F0',
+    borderStrong: '#CBD5E1',
+    text: '#0F172A',
+    textSecondary: '#334155',
+    textMuted: '#475569',
+    textSubtle: '#64748B',
+    secondaryBtnBg: '#E2E8F0',
+    secondaryBtnText: '#0F172A',
+    accent: '#059669',
+    accentDark: '#047857',
+    modalBackdrop: 'rgba(15,23,42,0.48)',
+    cardShadow: 0.08
+  }
+};
+
 export default function App() {
+  const systemScheme = useColorScheme();
+  const [themeMode, setThemeMode] = useState(systemScheme === 'light' ? 'light' : 'dark');
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const saved = await AsyncStorage.getItem(THEME_STORAGE_KEY);
+        if (saved === 'light' || saved === 'dark') {
+          setThemeMode(saved);
+        }
+      } catch (e) {
+        // ignore
+      }
+    })();
+  }, []);
+
+  const toggleTheme = async () => {
+    const next = themeMode === 'dark' ? 'light' : 'dark';
+    setThemeMode(next);
+    try {
+      await AsyncStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch (e) {
+      // ignore
+    }
+  };
+
+  const theme = THEMES[themeMode] || THEMES.dark;
+
   return (
     <SafeAreaProvider style={{ flex: 1 }}>
-      <StatusBar barStyle="light-content" backgroundColor="#0F172A" />
-      <View style={{ flex: 1, backgroundColor: '#0F172A' }}>
-        <CamScannerMain />
+      <StatusBar barStyle={theme.statusBar} backgroundColor={theme.bg} />
+      <View style={{ flex: 1, backgroundColor: theme.bg }}>
+        <CamScannerMain theme={theme} onToggleTheme={toggleTheme} />
       </View>
     </SafeAreaProvider>
   );
 }
 
-function CamScannerMain() {
+function CamScannerMain({ theme, onToggleTheme }) {
+  const styles = useMemo(() => createStyles(theme), [theme]);
   // Navigation State: 'home' | 'camera' | 'crop' | 'enhance'
   const [currentScreen, setCurrentScreen] = useState('home');
   const [docTitle, setDocTitle] = useState('Document_001');
@@ -1363,29 +1439,29 @@ function CamScannerMain() {
     const sections = isPrivacy ? PRIVACY_POLICY_SECTIONS : TERMS_OF_USE_SECTIONS;
 
     return (
-      <View style={[styles.modalCard, { maxHeight: SCREEN_HEIGHT * 0.82, borderWidth: 1, borderColor: '#334155' }]}>
-        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-          <Text style={[styles.modalTitle, { marginBottom: 0 }]}>{title}</Text>
-          <TouchableOpacity onPress={onBack}>
-            <Text style={{ color: '#10B981', fontSize: 14, fontWeight: '700' }}>{backLabel}</Text>
-          </TouchableOpacity>
+        <View style={[styles.modalCard, { maxHeight: SCREEN_HEIGHT * 0.82, borderWidth: 1, borderColor: theme.borderStrong }]}>
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <Text style={[styles.modalTitle, { marginBottom: 0 }]}>{title}</Text>
+            <TouchableOpacity onPress={onBack}>
+              <Text style={{ color: theme.accent, fontSize: 14, fontWeight: '700' }}>{backLabel}</Text>
+            </TouchableOpacity>
+          </View>
+          <Text style={{ color: theme.textSubtle, fontSize: 12, marginBottom: 12 }}>
+            Effective Date: {LEGAL_EFFECTIVE_DATE} • FlatScan by FajosTech
+          </Text>
+          <ScrollView style={{ maxHeight: SCREEN_HEIGHT * 0.58 }} showsVerticalScrollIndicator>
+            {sections.map((sec, idx) => (
+              <View key={idx} style={{ marginBottom: 14 }}>
+                <Text style={{ color: theme.accent, fontSize: 14, fontWeight: '700', marginBottom: 4 }}>
+                  {sec.heading}
+                </Text>
+                <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 19 }}>
+                  {sec.body}
+                </Text>
+              </View>
+            ))}
+          </ScrollView>
         </View>
-        <Text style={{ color: '#64748B', fontSize: 12, marginBottom: 12 }}>
-          Effective Date: {LEGAL_EFFECTIVE_DATE} • FlatScan by FajosTech
-        </Text>
-        <ScrollView style={{ maxHeight: SCREEN_HEIGHT * 0.58 }} showsVerticalScrollIndicator>
-          {sections.map((sec, idx) => (
-            <View key={idx} style={{ marginBottom: 14 }}>
-              <Text style={{ color: '#10B981', fontSize: 14, fontWeight: '700', marginBottom: 4 }}>
-                {sec.heading}
-              </Text>
-              <Text style={{ color: '#CBD5E1', fontSize: 13, lineHeight: 19 }}>
-                {sec.body}
-              </Text>
-            </View>
-          ))}
-        </ScrollView>
-      </View>
     );
   };
 
@@ -1406,7 +1482,7 @@ function CamScannerMain() {
         {paywallLegalView ? (
           renderLegalContent(paywallLegalView, () => setPaywallLegalView(null), '← Back')
         ) : (
-        <View style={[styles.modalCard, { borderWidth: 1, borderColor: '#334155' }]}>
+        <View style={[styles.modalCard, { borderWidth: 1, borderColor: theme.borderStrong }]}>
           {/* Header Logo + Badge */}
           <View style={{ alignItems: 'center', marginBottom: 14 }}>
             <Image
@@ -1448,7 +1524,7 @@ function CamScannerMain() {
           {/* Feature Checklist */}
           <View
             style={{
-              backgroundColor: '#0F172A',
+              backgroundColor: theme.inputBg,
               borderRadius: 12,
               padding: 14,
               gap: 10,
@@ -1464,7 +1540,7 @@ function CamScannerMain() {
               '✍️ Finger Signatures & Custom Security Watermarks',
               '🚫 No Recurring Fees — Yours Forever'
             ].map((item, i) => (
-              <Text key={i} style={{ color: '#E2E8F0', fontSize: 13, fontWeight: '500' }}>
+              <Text key={i} style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '500' }}>
                 {item}
               </Text>
             ))}
@@ -1510,7 +1586,7 @@ function CamScannerMain() {
               style={styles.modalCancelBtn}
               onPress={() => setShowPaywallModal(false)}
             >
-              <Text style={{ color: '#CBD5E1', fontSize: 13, fontWeight: '600' }}>
+              <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '600' }}>
                 {isPro ? 'Done' : 'Maybe Later'}
               </Text>
             </TouchableOpacity>
@@ -1526,17 +1602,17 @@ function CamScannerMain() {
               marginTop: 8,
               paddingTop: 10,
               borderTopWidth: 1,
-              borderTopColor: '#334155'
+              borderTopColor: theme.borderStrong
             }}
           >
             <TouchableOpacity onPress={() => handleOpenLegal('privacy', true)}>
-              <Text style={{ color: '#94A3B8', fontSize: 12, textDecorationLine: 'underline' }}>
+              <Text style={{ color: theme.textMuted, fontSize: 12, textDecorationLine: 'underline' }}>
                 Privacy Policy
               </Text>
             </TouchableOpacity>
-            <Text style={{ color: '#475569', fontSize: 12 }}>•</Text>
+            <Text style={{ color: theme.textSubtle, fontSize: 12 }}>•</Text>
             <TouchableOpacity onPress={() => handleOpenLegal('terms', true)}>
-              <Text style={{ color: '#94A3B8', fontSize: 12, textDecorationLine: 'underline' }}>
+              <Text style={{ color: theme.textMuted, fontSize: 12, textDecorationLine: 'underline' }}>
                 Terms of Use
               </Text>
             </TouchableOpacity>
@@ -1575,21 +1651,39 @@ function CamScannerMain() {
               <Text style={styles.headerSub}>FlatScan • Smart Document Scanner</Text>
             </View>
           </View>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <TouchableOpacity
+              style={[
+                styles.badgeCount,
+                {
+                  borderWidth: 1,
+                  borderColor: theme.borderStrong,
+                  paddingHorizontal: 9,
+                  paddingVertical: 5
+                }
+              ]}
+              onPress={onToggleTheme}
+              accessibilityLabel="Toggle Light or Dark Mode"
+            >
+              <Text style={{ fontSize: 13 }}>
+                {theme.mode === 'dark' ? '☀️' : '🌙'}
+              </Text>
+            </TouchableOpacity>
+
             <TouchableOpacity
               style={[
                 styles.badgeCount,
                 {
                   backgroundColor: isPro ? 'rgba(245, 158, 11, 0.18)' : 'rgba(16, 185, 129, 0.15)',
                   borderWidth: 1,
-                  borderColor: isPro ? '#F59E0B' : '#10B981'
+                  borderColor: isPro ? '#F59E0B' : theme.accent
                 }
               ]}
               onPress={() => openPaywall('')}
             >
               <Text
                 style={{
-                  color: isPro ? '#FBBF24' : '#10B981',
+                  color: isPro ? '#D97706' : theme.accent,
                   fontSize: 11,
                   fontWeight: '700'
                 }}
@@ -1845,7 +1939,7 @@ function CamScannerMain() {
             const filterInfo = FILTERS.find((f) => f.id === page.filter);
             return (
               <SafeAreaView style={styles.container} edges={['top', 'bottom', 'left', 'right']}>
-                <StatusBar barStyle="light-content" backgroundColor="#0F172A" />
+                <StatusBar barStyle={theme.statusBar} backgroundColor={theme.bg} />
 
                 {/* Preview Header */}
                 <View style={styles.editorHeader}>
@@ -2389,7 +2483,7 @@ function CamScannerMain() {
   if (currentScreen === 'crop') {
     return (
       <SafeAreaView style={styles.container} edges={['top', 'bottom', 'left', 'right']}>
-        <StatusBar barStyle="light-content" backgroundColor="#0F172A" />
+        <StatusBar barStyle={theme.statusBar} backgroundColor={theme.bg} />
 
         {/* Header */}
         <View style={styles.editorHeader}>
@@ -2593,7 +2687,7 @@ function CamScannerMain() {
   if (currentScreen === 'enhance') {
     return (
       <SafeAreaView style={styles.container} edges={['top', 'bottom', 'left', 'right']}>
-        <StatusBar barStyle="light-content" backgroundColor="#0F172A" />
+        <StatusBar barStyle={theme.statusBar} backgroundColor={theme.bg} />
 
         {/* Header */}
         <View style={styles.editorHeader}>
@@ -3152,40 +3246,40 @@ function CamScannerMain() {
   return null;
 }
 
-const styles = StyleSheet.create({
+const createStyles = (theme) => StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#0F172A'
+    backgroundColor: theme.bg
   },
   header: {
     height: 64,
-    backgroundColor: '#0F172A',
+    backgroundColor: theme.bg,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 20,
     borderBottomWidth: 1,
-    borderBottomColor: '#1E293B'
+    borderBottomColor: theme.border
   },
   headerTitleInput: {
-    color: '#FFFFFF',
+    color: theme.text,
     fontSize: 18,
     fontWeight: 'bold',
     padding: 0
   },
   headerSub: {
-    color: '#10B981',
+    color: theme.accent,
     fontSize: 11,
     fontWeight: '600'
   },
   badgeCount: {
-    backgroundColor: '#1E293B',
+    backgroundColor: theme.surface,
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 12
   },
   badgeCountText: {
-    color: '#94A3B8',
+    color: theme.textMuted,
     fontSize: 12,
     fontWeight: '600'
   },
@@ -3194,19 +3288,26 @@ const styles = StyleSheet.create({
     paddingBottom: 100
   },
   bannerCard: {
-    backgroundColor: '#1E293B',
+    backgroundColor: theme.surface,
     borderRadius: 16,
     padding: 18,
-    marginBottom: 20
+    marginBottom: 20,
+    borderWidth: theme.mode === 'light' ? 1 : 0,
+    borderColor: theme.border,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: theme.cardShadow,
+    shadowRadius: 8,
+    elevation: theme.mode === 'light' ? 2 : 0
   },
   bannerTitle: {
-    color: '#FFFFFF',
+    color: theme.text,
     fontSize: 18,
     fontWeight: 'bold',
     marginBottom: 6
   },
   bannerDesc: {
-    color: '#94A3B8',
+    color: theme.textMuted,
     fontSize: 13,
     lineHeight: 18,
     marginBottom: 16
@@ -3218,14 +3319,14 @@ const styles = StyleSheet.create({
   },
   primaryActionBtn: {
     flex: 1,
-    backgroundColor: '#059669',
+    backgroundColor: theme.accentDark,
     paddingVertical: 14,
     borderRadius: 10,
     alignItems: 'center',
     elevation: 3,
     shadowColor: '#059669',
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.3,
+    shadowOpacity: 0.25,
     shadowRadius: 4
   },
   primaryActionBtnText: {
@@ -3235,13 +3336,13 @@ const styles = StyleSheet.create({
   },
   secondaryActionBtn: {
     flex: 1,
-    backgroundColor: '#334155',
+    backgroundColor: theme.secondaryBtnBg,
     paddingVertical: 14,
     borderRadius: 10,
     alignItems: 'center'
   },
   secondaryActionBtnText: {
-    color: '#FFFFFF',
+    color: theme.secondaryBtnText,
     fontWeight: 'bold',
     fontSize: 15
   },
@@ -3251,30 +3352,30 @@ const styles = StyleSheet.create({
   },
   pillBtn: {
     flex: 1,
-    backgroundColor: '#0F172A',
+    backgroundColor: theme.inputBg,
     paddingVertical: 10,
     borderRadius: 8,
     alignItems: 'center'
   },
   pillBtnText: {
-    color: '#10B981',
+    color: theme.accent,
     fontWeight: '600',
     fontSize: 12
   },
   sectionTitle: {
-    color: '#FFFFFF',
+    color: theme.text,
     fontSize: 16,
     fontWeight: 'bold',
     marginBottom: 12
   },
   emptyState: {
-    backgroundColor: '#1E293B',
+    backgroundColor: theme.surface,
     borderRadius: 14,
     padding: 36,
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: theme.borderStrong,
     borderStyle: 'dashed'
   },
   emptyIcon: {
@@ -3282,13 +3383,13 @@ const styles = StyleSheet.create({
     marginBottom: 12
   },
   emptyTitle: {
-    color: '#FFFFFF',
+    color: theme.text,
     fontSize: 16,
     fontWeight: 'bold',
     marginBottom: 6
   },
   emptySub: {
-    color: '#64748B',
+    color: theme.textSubtle,
     fontSize: 13,
     textAlign: 'center',
     lineHeight: 18
@@ -3300,14 +3401,16 @@ const styles = StyleSheet.create({
   },
   pageCard: {
     width: (SCREEN_WIDTH - 44) / 2,
-    backgroundColor: '#1E293B',
+    backgroundColor: theme.surface,
     borderRadius: 12,
-    overflow: 'hidden'
+    overflow: 'hidden',
+    borderWidth: theme.mode === 'light' ? 1 : 0,
+    borderColor: theme.border
   },
   pageThumb: {
     width: '100%',
     height: 180,
-    backgroundColor: '#0F172A'
+    backgroundColor: theme.inputBg
   },
   pageCardFooter: {
     flexDirection: 'row',
@@ -3315,7 +3418,7 @@ const styles = StyleSheet.create({
     padding: 10
   },
   pageNum: {
-    color: '#FFFFFF',
+    color: theme.text,
     fontSize: 12,
     fontWeight: 'bold'
   },
@@ -3329,10 +3432,10 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     right: 0,
-    backgroundColor: '#0F172A',
+    backgroundColor: theme.bg,
     padding: 16,
     borderTopWidth: 1,
-    borderTopColor: '#1E293B'
+    borderTopColor: theme.border
   },
   exportBtn: {
     backgroundColor: '#10B981',
@@ -3350,7 +3453,7 @@ const styles = StyleSheet.create({
     opacity: 0.4
   },
 
-  // Camera Styles
+  // Camera Styles (always dark for camera viewfinders)
   camIconBtn: {
     height: 44,
     borderRadius: 22,
@@ -3437,19 +3540,19 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 16,
     borderBottomWidth: 1,
-    borderBottomColor: '#1E293B'
+    borderBottomColor: theme.border
   },
   editorNavText: {
-    color: '#94A3B8',
+    color: theme.textMuted,
     fontSize: 15
   },
   editorTitle: {
-    color: '#FFFFFF',
+    color: theme.text,
     fontSize: 17,
     fontWeight: 'bold'
   },
   editorDoneText: {
-    color: '#10B981',
+    color: theme.accent,
     fontSize: 15,
     fontWeight: 'bold'
   },
@@ -3488,11 +3591,13 @@ const styles = StyleSheet.create({
   cropActionBtn: {
     paddingVertical: 12,
     paddingHorizontal: 28,
-    backgroundColor: '#1E293B',
-    borderRadius: 8
+    backgroundColor: theme.surface,
+    borderRadius: 8,
+    borderWidth: theme.mode === 'light' ? 1 : 0,
+    borderColor: theme.borderStrong
   },
   cropActionText: {
-    color: '#FFFFFF',
+    color: theme.text,
     fontSize: 14,
     fontWeight: '600'
   },
@@ -3501,12 +3606,14 @@ const styles = StyleSheet.create({
   enhancePreviewBox: {
     flex: 1,
     margin: 16,
-    backgroundColor: '#0F172A',
+    backgroundColor: theme.inputBg,
     borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
-    position: 'relative'
+    position: 'relative',
+    borderWidth: theme.mode === 'light' ? 1 : 0,
+    borderColor: theme.border
   },
   filterBadge: {
     position: 'absolute',
@@ -3569,17 +3676,19 @@ const styles = StyleSheet.create({
     paddingVertical: 8
   },
   toolBtn: {
-    backgroundColor: '#1E293B',
+    backgroundColor: theme.surface,
     paddingVertical: 10,
     paddingHorizontal: 14,
-    borderRadius: 8
+    borderRadius: 8,
+    borderWidth: theme.mode === 'light' ? 1 : 0,
+    borderColor: theme.borderStrong
   },
   toolBtnActive: {
     borderColor: '#10B981',
     borderWidth: 1
   },
   toolBtnText: {
-    color: '#FFFFFF',
+    color: theme.text,
     fontSize: 13,
     fontWeight: '600'
   },
@@ -3587,7 +3696,7 @@ const styles = StyleSheet.create({
     height: 90,
     paddingVertical: 8,
     borderTopWidth: 1,
-    borderTopColor: '#1E293B'
+    borderTopColor: theme.border
   },
   filterCard: {
     width: 74,
@@ -3595,8 +3704,10 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginHorizontal: 6,
     borderRadius: 8,
-    backgroundColor: '#1E293B',
-    paddingVertical: 8
+    backgroundColor: theme.surface,
+    paddingVertical: 8,
+    borderWidth: theme.mode === 'light' ? 1 : 0,
+    borderColor: theme.border
   },
   filterCardActive: {
     backgroundColor: '#059669',
@@ -3607,7 +3718,7 @@ const styles = StyleSheet.create({
     marginBottom: 4
   },
   filterName: {
-    color: '#94A3B8',
+    color: theme.textMuted,
     fontSize: 11,
     fontWeight: '600'
   },
@@ -3619,44 +3730,44 @@ const styles = StyleSheet.create({
   // Modal Styles
   modalBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.75)',
+    backgroundColor: theme.modalBackdrop,
     alignItems: 'center',
     justifyContent: 'center',
     padding: 20
   },
   modalCard: {
     width: '100%',
-    backgroundColor: '#1E293B',
+    backgroundColor: theme.surface,
     borderRadius: 16,
     padding: 20
   },
   modalTitle: {
-    color: '#FFFFFF',
+    color: theme.text,
     fontSize: 18,
     fontWeight: 'bold',
     marginBottom: 6
   },
   modalSub: {
-    color: '#94A3B8',
+    color: theme.textMuted,
     fontSize: 13,
     lineHeight: 18,
     marginBottom: 16
   },
   controlLabel: {
-    color: '#CBD5E1',
+    color: theme.textSecondary,
     fontSize: 12,
     fontWeight: '600',
     marginBottom: 6,
     marginTop: 8
   },
   watermarkInput: {
-    backgroundColor: '#0F172A',
-    color: '#FFFFFF',
+    backgroundColor: theme.inputBg,
+    color: theme.text,
     borderRadius: 8,
     padding: 12,
     fontSize: 15,
     borderWidth: 1,
-    borderColor: '#334155'
+    borderColor: theme.borderStrong
   },
   pillRow: {
     flexDirection: 'row',
@@ -3665,19 +3776,19 @@ const styles = StyleSheet.create({
   },
   choicePill: {
     flex: 1,
-    backgroundColor: '#0F172A',
+    backgroundColor: theme.inputBg,
     paddingVertical: 8,
     borderRadius: 6,
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#334155'
+    borderColor: theme.borderStrong
   },
   choicePillActive: {
     backgroundColor: '#059669',
     borderColor: '#10B981'
   },
   choicePillText: {
-    color: '#94A3B8',
+    color: theme.textMuted,
     fontSize: 12,
     fontWeight: '600'
   },
@@ -3687,10 +3798,10 @@ const styles = StyleSheet.create({
   },
   watermarkMiniPreview: {
     height: 70,
-    backgroundColor: '#0F172A',
+    backgroundColor: theme.inputBg,
     borderRadius: 8,
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: theme.borderStrong,
     marginVertical: 12,
     alignItems: 'center',
     justifyContent: 'center',
@@ -3704,10 +3815,10 @@ const styles = StyleSheet.create({
   idSlot: {
     flex: 1,
     height: 120,
-    backgroundColor: '#0F172A',
+    backgroundColor: theme.inputBg,
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: theme.borderStrong,
     borderStyle: 'dashed',
     alignItems: 'center',
     justifyContent: 'center',
@@ -3718,7 +3829,7 @@ const styles = StyleSheet.create({
     height: '100%'
   },
   idSlotText: {
-    color: '#10B981',
+    color: theme.accent,
     fontSize: 13,
     fontWeight: '600'
   },
@@ -3728,7 +3839,9 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     marginBottom: 16,
     overflow: 'hidden',
-    position: 'relative'
+    position: 'relative',
+    borderWidth: 1,
+    borderColor: theme.borderStrong
   },
   modalActions: {
     flexDirection: 'row',
@@ -3741,7 +3854,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16
   },
   modalCancelText: {
-    color: '#94A3B8',
+    color: theme.textMuted,
     fontSize: 14
   },
   modalConfirmBtn: {
