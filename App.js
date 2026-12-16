@@ -14,7 +14,8 @@ import {
   PanResponder,
   ActivityIndicator,
   NativeModules,
-  TurboModuleRegistry
+  TurboModuleRegistry,
+  Linking
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import Constants from 'expo-constants';
@@ -32,6 +33,13 @@ import {
   purchasePro,
   restoreProPurchases
 } from './purchases';
+import {
+  PRIVACY_POLICY_URL,
+  TERMS_OF_USE_URL,
+  LEGAL_EFFECTIVE_DATE,
+  PRIVACY_POLICY_SECTIONS,
+  TERMS_OF_USE_SECTIONS
+} from './legal';
 import Svg, {
   Defs,
   Filter,
@@ -131,6 +139,8 @@ function CamScannerMain() {
   const [showPaywallModal, setShowPaywallModal] = useState(false);
   const [paywallFeature, setPaywallFeature] = useState('');
   const [isPurchasing, setIsPurchasing] = useState(false);
+  const [paywallLegalView, setPaywallLegalView] = useState(null);
+  const [standaloneLegalView, setStandaloneLegalView] = useState(null);
 
   // Watermark state with editable font size, opacity, rotation, color
   const [showWatermarkModal, setShowWatermarkModal] = useState(false);
@@ -250,7 +260,25 @@ function CamScannerMain() {
 
   const openPaywall = (featureLabel = '') => {
     setPaywallFeature(featureLabel);
+    setPaywallLegalView(null);
     setShowPaywallModal(true);
+  };
+
+  const handleOpenLegal = async (docType, insidePaywall = false) => {
+    const url = docType === 'privacy' ? PRIVACY_POLICY_URL : TERMS_OF_USE_URL;
+    if (url && url.startsWith('http')) {
+      try {
+        await Linking.openURL(url);
+        return;
+      } catch (e) {
+        // Fallback to built-in offline legal reader
+      }
+    }
+    if (insidePaywall) {
+      setPaywallLegalView(docType);
+    } else {
+      setStandaloneLegalView(docType);
+    }
   };
 
   const requirePro = (featureLabel, onAllowed) => {
@@ -1094,14 +1122,55 @@ function CamScannerMain() {
   // ==========================================
   // RENDER: FlatScan Pro One-Time Paywall Modal
   // ==========================================
+  const renderLegalContent = (docType, onBack, backLabel) => {
+    const isPrivacy = docType === 'privacy';
+    const title = isPrivacy ? 'Privacy Policy' : 'Terms of Use';
+    const sections = isPrivacy ? PRIVACY_POLICY_SECTIONS : TERMS_OF_USE_SECTIONS;
+
+    return (
+      <View style={[styles.modalCard, { maxHeight: SCREEN_HEIGHT * 0.82, borderWidth: 1, borderColor: '#334155' }]}>
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+          <Text style={[styles.modalTitle, { marginBottom: 0 }]}>{title}</Text>
+          <TouchableOpacity onPress={onBack}>
+            <Text style={{ color: '#10B981', fontSize: 14, fontWeight: '700' }}>{backLabel}</Text>
+          </TouchableOpacity>
+        </View>
+        <Text style={{ color: '#64748B', fontSize: 12, marginBottom: 12 }}>
+          Effective Date: {LEGAL_EFFECTIVE_DATE} • FlatScan by FajosTech
+        </Text>
+        <ScrollView style={{ maxHeight: SCREEN_HEIGHT * 0.58 }} showsVerticalScrollIndicator>
+          {sections.map((sec, idx) => (
+            <View key={idx} style={{ marginBottom: 14 }}>
+              <Text style={{ color: '#10B981', fontSize: 14, fontWeight: '700', marginBottom: 4 }}>
+                {sec.heading}
+              </Text>
+              <Text style={{ color: '#CBD5E1', fontSize: 13, lineHeight: 19 }}>
+                {sec.body}
+              </Text>
+            </View>
+          ))}
+        </ScrollView>
+      </View>
+    );
+  };
+
   const renderPaywallModal = () => (
     <Modal
       visible={showPaywallModal}
       animationType="slide"
       transparent
-      onRequestClose={() => setShowPaywallModal(false)}
+      onRequestClose={() => {
+        if (paywallLegalView) {
+          setPaywallLegalView(null);
+        } else {
+          setShowPaywallModal(false);
+        }
+      }}
     >
       <View style={styles.modalBackdrop}>
+        {paywallLegalView ? (
+          renderLegalContent(paywallLegalView, () => setPaywallLegalView(null), '← Back')
+        ) : (
         <View style={[styles.modalCard, { borderWidth: 1, borderColor: '#334155' }]}>
           {/* Header Logo + Badge */}
           <View style={{ alignItems: 'center', marginBottom: 14 }}>
@@ -1211,7 +1280,34 @@ function CamScannerMain() {
               </Text>
             </TouchableOpacity>
           </View>
+
+          {/* Privacy Policy & Terms of Use Links (Required for App Store Review) */}
+          <View
+            style={{
+              flexDirection: 'row',
+              justifyContent: 'center',
+              alignItems: 'center',
+              gap: 10,
+              marginTop: 8,
+              paddingTop: 10,
+              borderTopWidth: 1,
+              borderTopColor: '#334155'
+            }}
+          >
+            <TouchableOpacity onPress={() => handleOpenLegal('privacy', true)}>
+              <Text style={{ color: '#94A3B8', fontSize: 12, textDecorationLine: 'underline' }}>
+                Privacy Policy
+              </Text>
+            </TouchableOpacity>
+            <Text style={{ color: '#475569', fontSize: 12 }}>•</Text>
+            <TouchableOpacity onPress={() => handleOpenLegal('terms', true)}>
+              <Text style={{ color: '#94A3B8', fontSize: 12, textDecorationLine: 'underline' }}>
+                Terms of Use
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
+        )}
       </View>
     </Modal>
   );
@@ -1390,6 +1486,29 @@ function CamScannerMain() {
               ))}
             </View>
           )}
+          {/* Legal Footer Links */}
+          <View
+            style={{
+              flexDirection: 'row',
+              justifyContent: 'center',
+              alignItems: 'center',
+              gap: 12,
+              marginTop: 28,
+              marginBottom: 12
+            }}
+          >
+            <TouchableOpacity onPress={() => handleOpenLegal('privacy', false)}>
+              <Text style={{ color: '#64748B', fontSize: 12, textDecorationLine: 'underline' }}>
+                Privacy Policy
+              </Text>
+            </TouchableOpacity>
+            <Text style={{ color: '#334155', fontSize: 12 }}>•</Text>
+            <TouchableOpacity onPress={() => handleOpenLegal('terms', false)}>
+              <Text style={{ color: '#64748B', fontSize: 12, textDecorationLine: 'underline' }}>
+                Terms of Use
+              </Text>
+            </TouchableOpacity>
+          </View>
         </ScrollView>
 
         {/* Sticky Export PDF Bar */}
@@ -1692,6 +1811,19 @@ function CamScannerMain() {
         </Modal>
 
         {renderPaywallModal()}
+
+        {/* Standalone Legal Reader Modal (from Home footer) */}
+        <Modal
+          visible={standaloneLegalView !== null}
+          animationType="slide"
+          transparent
+          onRequestClose={() => setStandaloneLegalView(null)}
+        >
+          <View style={styles.modalBackdrop}>
+            {standaloneLegalView &&
+              renderLegalContent(standaloneLegalView, () => setStandaloneLegalView(null), 'Close')}
+          </View>
+        </Modal>
       </SafeAreaView>
     );
   }
