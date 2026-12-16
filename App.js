@@ -311,7 +311,6 @@ function CamScannerMain({ theme, onToggleTheme }) {
   const startCornersRef = useRef(corners);
 
   // ID Card Dual-Sided state
-  const [showIdCardModal, setShowIdCardModal] = useState(false);
   const [idCaptureSide, setIdCaptureSide] = useState('front');
   const [isCapturingId, setIsCapturingId] = useState(false);
   const [idFrontUri, setIdFrontUri] = useState(null);
@@ -579,28 +578,52 @@ function CamScannerMain({ theme, onToggleTheme }) {
       });
 
       if (status === 'success' && scannedImages && scannedImages.length > 0) {
-        const scannedUri = scannedImages[0];
-        Image.getSize(
-          scannedUri,
-          (w, h) => {
-            setRawImageSize({ width: w, height: h });
-            setCurrentImageSize({ width: w, height: h });
-          },
-          () => {}
-        );
-        const b64DataUri = await getBase64ForUri(scannedUri, null);
-        setRawImageUri(scannedUri);
-        setRawImageBase64(b64DataUri);
-        setFlattenedImageUri(scannedUri);
-        setFlattenedImageBase64(b64DataUri);
-        setCurrentImageUri(scannedUri);
-        setCurrentImageBase64(b64DataUri);
-        setFilterAppliedOnServer(false);
-        setCurrentFilter('original');
-        setRotationAngle(0);
-        setActiveSignature(null);
-        setEditingPageIndex(null);
-        setCurrentScreen('enhance');
+        if (scannedImages.length === 1) {
+          const scannedUri = scannedImages[0];
+          Image.getSize(
+            scannedUri,
+            (w, h) => {
+              setRawImageSize({ width: w, height: h });
+              setCurrentImageSize({ width: w, height: h });
+            },
+            () => {}
+          );
+          const b64DataUri = await getBase64ForUri(scannedUri, null);
+          setRawImageUri(scannedUri);
+          setRawImageBase64(b64DataUri);
+          setFlattenedImageUri(scannedUri);
+          setFlattenedImageBase64(b64DataUri);
+          setCurrentImageUri(scannedUri);
+          setCurrentImageBase64(b64DataUri);
+          setFilterAppliedOnServer(false);
+          setCurrentFilter('original');
+          setRotationAngle(0);
+          setActiveSignature(null);
+          setEditingPageIndex(null);
+          setCurrentScreen('enhance');
+        } else {
+          // User scanned multiple pages in one Smart Auto-Scan session -> add all pages
+          const newPages = await Promise.all(
+            scannedImages.map(async (uri, idx) => {
+              const b64 = await getBase64ForUri(uri, null);
+              return {
+                id: `page_${Date.now()}_${idx}`,
+                uri,
+                base64: b64,
+                filter: 'original',
+                filterBaked: false,
+                rotation: 0,
+                watermark: ''
+              };
+            })
+          );
+          setPages((prev) => [...prev, ...newPages]);
+          setCurrentScreen('home');
+          Alert.alert(
+            'Pages Added',
+            `Added ${newPages.length} scanned pages to your document.`
+          );
+        }
       }
     } catch (err) {
       Alert.alert('Scanner Error', err.message || 'Unable to launch native document scanner.');
@@ -1031,57 +1054,60 @@ function CamScannerMain({ theme, onToggleTheme }) {
   // ==========================================
   // ID Card Exact-Dimension Scanner (ISO ID-1: 85.6 x 54 mm)
   // ==========================================
-  const pickIdCardSide = async (side) => {
+  const pickIdCardSide = async (side, forceFrameBox = false) => {
     setIdCaptureSide(side);
 
-    // 1. In TestFlight / standalone builds, launch native on-device Smart Scanner directly
-    //    so slanted/bent ID cards are automatically edge-detected, perspective-straightened,
-    //    and cropped tightly to the exact card edges.
-    if (NativeDocumentScanner && NativeDocumentScanner.scanDocument) {
-      setShowIdCardModal(false);
+    const camPerm = await ImagePicker.requestCameraPermissionsAsync();
+    if (!camPerm.granted) {
+      Alert.alert(
+        'Camera Permission Needed',
+        'FlatScan needs camera access to scan your ID card. Please enable Camera in Settings.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Open Settings', onPress: () => Linking.openSettings() }
+        ]
+      );
+      return;
+    }
+
+    // 1. In standalone/TestFlight builds, launch native on-device Smart Scanner directly
+    //    (No React Native Modal is open, so iOS UIKit never deadlocks!)
+    if (!forceFrameBox && NativeDocumentScanner && NativeDocumentScanner.scanDocument) {
       try {
         const { scannedImages, status } = await NativeDocumentScanner.scanDocument({
-          maxNumPages: 1,
+          maxNumPages: 2,
           letUserAdjustCrop: true,
           responseType: 'imageFilePath'
         });
 
         if (status === 'success' && scannedImages && scannedImages.length > 0) {
-          const uri = scannedImages[0];
-          const b64 = await getBase64ForUri(uri, null);
-          if (side === 'front') {
-            setIdFrontUri(uri);
-            setIdFrontBase64(b64);
+          if (scannedImages.length >= 2 && side === 'front') {
+            const frontB64 = await getBase64ForUri(scannedImages[0], null);
+            const backB64 = await getBase64ForUri(scannedImages[1], null);
+            setIdFrontUri(scannedImages[0]);
+            setIdFrontBase64(frontB64);
+            setIdBackUri(scannedImages[1]);
+            setIdBackBase64(backB64);
           } else {
-            setIdBackUri(uri);
-            setIdBackBase64(b64);
+            const uri = scannedImages[0];
+            const b64 = await getBase64ForUri(uri, null);
+            if (side === 'front') {
+              setIdFrontUri(uri);
+              setIdFrontBase64(b64);
+            } else {
+              setIdBackUri(uri);
+              setIdBackBase64(b64);
+            }
           }
         }
       } catch (err) {
         Alert.alert('Scanner Error', err.message || 'Unable to scan ID card.');
-      } finally {
-        setShowIdCardModal(true);
       }
       return;
     }
 
-    // 2. Fallback (Expo Go): open exact-dimension ID cutout viewfinder
-    try {
-      if (!permission?.granted) {
-        const res = await requestPermission();
-        if (!res.granted) {
-          Alert.alert(
-            'Camera Permission Needed',
-            'Please allow camera access in Settings to scan your ID card.'
-          );
-          return;
-        }
-      }
-      setShowIdCardModal(false);
-      setCurrentScreen('idcamera');
-    } catch (err) {
-      Alert.alert('Camera Error', err.message || 'Unable to open ID card scanner.');
-    }
+    // 2. Fallback / Frame Box mode: open exact-dimension ID cutout viewfinder
+    setCurrentScreen('idcamera');
   };
 
   const handleCaptureIdCard = async () => {
@@ -1137,8 +1163,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
         setIdBackBase64(b64);
       }
 
-      setCurrentScreen('home');
-      setShowIdCardModal(true);
+      setCurrentScreen('idcard');
     } catch (err) {
       Alert.alert('Capture Error', err.message || 'Could not capture ID card. Please try again.');
     } finally {
@@ -1185,8 +1210,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
           setIdBackUri(uri);
           setIdBackBase64(b64);
         }
-        setCurrentScreen('home');
-        setShowIdCardModal(true);
+        setCurrentScreen('idcard');
       }
     } catch (err) {
       Alert.alert('Scanner Error', err.message || 'Unable to launch Smart Auto-Scan.');
@@ -1214,7 +1238,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
     setIdFrontBase64(null);
     setIdBackUri(null);
     setIdBackBase64(null);
-    setShowIdCardModal(false);
+    setCurrentScreen('home');
     Alert.alert(
       'ID Card Saved',
       'Saved at exact ID card dimensions with no extra borders.'
@@ -1721,7 +1745,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
               activeOpacity={0.85}
             >
               <Text style={{ color: '#FFFFFF', fontWeight: 'bold', fontSize: 15 }}>
-                ✨ Smart Auto-Scan {isPro && HAS_NATIVE_SCANNER ? '(On-Device)' : ''}
+                ✨ Smart Auto-Scan
               </Text>
               {!isPro && <ProLockBadge />}
             </TouchableOpacity>
@@ -1760,7 +1784,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
                   { flexDirection: 'row', justifyContent: 'center', gap: 5 },
                   !isPro && { borderWidth: 1, borderColor: 'rgba(245, 158, 11, 0.35)' }
                 ]}
-                onPress={() => requirePro('Exact-Size ID Card Scanner', () => setShowIdCardModal(true))}
+                onPress={() => requirePro('Exact-Size ID Card Scanner', () => setCurrentScreen('idcard'))}
               >
                 <Text style={styles.pillBtnText}>🪪 ID Card</Text>
                 {!isPro && <ProLockBadge compact />}
@@ -1867,66 +1891,6 @@ function CamScannerMain({ theme, onToggleTheme }) {
             )}
           </TouchableOpacity>
         </View>
-
-        {/* ID Card Modal */}
-        <Modal
-          visible={showIdCardModal}
-          animationType="slide"
-          transparent
-          onRequestClose={() => setShowIdCardModal(false)}
-        >
-          <View style={styles.modalBackdrop}>
-            <View style={styles.modalCard}>
-              <Text style={styles.modalTitle}>ID Card Scanner</Text>
-              <Text style={styles.modalSub}>
-                Scan the front (and optional back) of your card. Edges are auto-cropped and exported at exact ID card dimensions (85.6 × 54 mm) with zero extra borders.
-              </Text>
-
-              <View style={styles.idSlotsRow}>
-                <TouchableOpacity
-                  style={styles.idSlot}
-                  onPress={() => pickIdCardSide('front')}
-                >
-                  {idFrontUri ? (
-                    <Image source={{ uri: idFrontUri }} style={styles.idSlotImg} resizeMode="cover" />
-                  ) : (
-                    <Text style={styles.idSlotText}>+ Front Side</Text>
-                  )}
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={styles.idSlot}
-                  onPress={() => pickIdCardSide('back')}
-                >
-                  {idBackUri ? (
-                    <Image source={{ uri: idBackUri }} style={styles.idSlotImg} resizeMode="cover" />
-                  ) : (
-                    <Text style={styles.idSlotText}>+ Back (Optional)</Text>
-                  )}
-                </TouchableOpacity>
-              </View>
-
-              <View style={styles.modalActions}>
-                <TouchableOpacity
-                  style={styles.modalCancelBtn}
-                  onPress={() => setShowIdCardModal(false)}
-                >
-                  <Text style={styles.modalCancelText}>Cancel</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[
-                    styles.modalConfirmBtn,
-                    !idFrontUri && styles.btnDisabled
-                  ]}
-                  disabled={!idFrontUri}
-                  onPress={handleSaveIdCard}
-                >
-                  <Text style={styles.modalConfirmText}>Save ID Card</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          </View>
-        </Modal>
 
         {/* Full-Screen Saved Page Preview Modal */}
         <Modal
@@ -2185,6 +2149,120 @@ function CamScannerMain({ theme, onToggleTheme }) {
   }
 
   // ==========================================
+  // RENDER: Screen 2A - Dedicated ID Card Scanner Workspace (No Modal Deadlock!)
+  // ==========================================
+  if (currentScreen === 'idcard') {
+    return (
+      <SafeAreaView style={styles.container} edges={['top', 'bottom', 'left', 'right']}>
+        <StatusBar barStyle={theme.statusBar} backgroundColor={theme.bg} />
+
+        {/* Header */}
+        <View style={styles.editorHeader}>
+          <TouchableOpacity onPress={() => setCurrentScreen('home')}>
+            <Text style={styles.editorNavText}>Back</Text>
+          </TouchableOpacity>
+          <Text style={styles.editorTitle}>ID Card Scanner</Text>
+          <TouchableOpacity
+            disabled={!idFrontUri}
+            style={!idFrontUri ? styles.btnDisabled : null}
+            onPress={handleSaveIdCard}
+          >
+            <Text style={styles.editorDoneText}>Save ✓</Text>
+          </TouchableOpacity>
+        </View>
+
+        <ScrollView contentContainerStyle={{ padding: 20, gap: 18 }}>
+          <Text style={[styles.modalSub, { marginBottom: 4 }]}>
+            Scan the front (and optional back) of your card. Exported at exact ISO ID card dimensions (85.6 × 54 mm) with zero extra borders.
+          </Text>
+
+          {/* Front Side Card Slot */}
+          <View>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <Text style={styles.controlLabel}>FRONT SIDE (85.6 × 54 mm)</Text>
+              <TouchableOpacity onPress={() => pickIdCardSide('front', true)}>
+                <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                  Use Frame Box
+                </Text>
+              </TouchableOpacity>
+            </View>
+            <TouchableOpacity
+              style={{
+                width: '100%',
+                aspectRatio: 85.6 / 53.98,
+                backgroundColor: theme.surface,
+                borderRadius: 12,
+                borderWidth: 1.5,
+                borderColor: idFrontUri ? theme.accent : theme.borderStrong,
+                borderStyle: idFrontUri ? 'solid' : 'dashed',
+                alignItems: 'center',
+                justifyContent: 'center',
+                overflow: 'hidden'
+              }}
+              onPress={() => pickIdCardSide('front', false)}
+              activeOpacity={0.85}
+            >
+              {idFrontUri ? (
+                <Image source={{ uri: idFrontUri }} style={{ width: '100%', height: '100%' }} resizeMode="cover" />
+              ) : (
+                <View style={{ alignItems: 'center', gap: 6 }}>
+                  <Text style={{ fontSize: 28 }}>🪪</Text>
+                  <Text style={styles.idSlotText}>Tap to Scan Front Side</Text>
+                </View>
+              )}
+            </TouchableOpacity>
+          </View>
+
+          {/* Back Side Card Slot */}
+          <View>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <Text style={styles.controlLabel}>BACK SIDE (OPTIONAL)</Text>
+              <TouchableOpacity onPress={() => pickIdCardSide('back', true)}>
+                <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                  Use Frame Box
+                </Text>
+              </TouchableOpacity>
+            </View>
+            <TouchableOpacity
+              style={{
+                width: '100%',
+                aspectRatio: 85.6 / 53.98,
+                backgroundColor: theme.surface,
+                borderRadius: 12,
+                borderWidth: 1.5,
+                borderColor: idBackUri ? theme.accent : theme.borderStrong,
+                borderStyle: idBackUri ? 'solid' : 'dashed',
+                alignItems: 'center',
+                justifyContent: 'center',
+                overflow: 'hidden'
+              }}
+              onPress={() => pickIdCardSide('back', false)}
+              activeOpacity={0.85}
+            >
+              {idBackUri ? (
+                <Image source={{ uri: idBackUri }} style={{ width: '100%', height: '100%' }} resizeMode="cover" />
+              ) : (
+                <View style={{ alignItems: 'center', gap: 6 }}>
+                  <Text style={{ fontSize: 28 }}>🪪</Text>
+                  <Text style={styles.idSlotText}>Tap to Scan Back Side</Text>
+                </View>
+              )}
+            </TouchableOpacity>
+          </View>
+
+          <TouchableOpacity
+            style={[styles.exportBtn, !idFrontUri && styles.btnDisabled, { marginTop: 8 }]}
+            disabled={!idFrontUri}
+            onPress={handleSaveIdCard}
+          >
+            <Text style={styles.exportBtnText}>Save ID Card</Text>
+          </TouchableOpacity>
+        </ScrollView>
+      </SafeAreaView>
+    );
+  }
+
+  // ==========================================
   // RENDER: Screen 2B - Dedicated Exact-Dimension ID Card Scanner
   // ==========================================
   if (currentScreen === 'idcamera') {
@@ -2240,8 +2318,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
           <TouchableOpacity
             style={styles.camIconBtn}
             onPress={() => {
-              setCurrentScreen('home');
-              setShowIdCardModal(true);
+              setCurrentScreen('idcard');
             }}
           >
             <Text style={styles.camIconText}>✕</Text>
