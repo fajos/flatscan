@@ -483,6 +483,19 @@ function CamScannerMain() {
     }
 
     try {
+      const camPerm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!camPerm.granted) {
+        Alert.alert(
+          'Camera Permission Needed',
+          'FlatScan needs camera access to scan documents. Please enable Camera in Settings.',
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Open Settings', onPress: () => Linking.openSettings() }
+          ]
+        );
+        return;
+      }
+
       const { scannedImages, status } = await NativeDocumentScanner.scanDocument({
         maxNumPages: 1,
         letUserAdjustCrop: true,
@@ -545,6 +558,19 @@ function CamScannerMain() {
 
   const handleLaunchNativeCamera = async () => {
     try {
+      const camPerm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!camPerm.granted) {
+        Alert.alert(
+          'Camera Permission Needed',
+          'FlatScan needs camera access to scan documents. Please enable Camera in Settings.',
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Open Settings', onPress: () => Linking.openSettings() }
+          ]
+        );
+        return;
+      }
+
       const result = await ImagePicker.launchCameraAsync({
         mediaTypes: ['images'],
         allowsEditing: false,
@@ -584,6 +610,19 @@ function CamScannerMain() {
 
   const handlePickFromGallery = async () => {
     try {
+      const libPerm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!libPerm.granted) {
+        Alert.alert(
+          'Photo Library Permission Needed',
+          'FlatScan needs photo library access to import documents. Please enable Photos in Settings.',
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Open Settings', onPress: () => Linking.openSettings() }
+          ]
+        );
+        return;
+      }
+
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
         allowsEditing: false,
@@ -1041,6 +1080,19 @@ function CamScannerMain() {
     }
 
     try {
+      const camPerm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!camPerm.granted) {
+        Alert.alert(
+          'Camera Permission Needed',
+          'FlatScan needs camera access to scan documents. Please enable Camera in Settings.',
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Open Settings', onPress: () => Linking.openSettings() }
+          ]
+        );
+        return;
+      }
+
       const { scannedImages, status } = await NativeDocumentScanner.scanDocument({
         maxNumPages: 1,
         letUserAdjustCrop: true,
