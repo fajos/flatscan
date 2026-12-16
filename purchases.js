@@ -21,9 +21,9 @@ const IS_DEV_ENV =
 
 const REVENUECAT_DEV_TEST_KEY = 'test_kJnplnUKCMTEEbrDOAPAKJiOtyr';
 
-// Production RevenueCat Public SDK keys (set via EAS env / secrets for TestFlight & App Store)
+// Production RevenueCat Public SDK keys (used in preview / TestFlight / App Store builds)
 const REVENUECAT_PROD_KEYS = {
-  ios: process.env.EXPO_PUBLIC_RC_IOS_KEY || 'appl_REPLACE_WITH_YOUR_REVENUECAT_IOS_KEY',
+  ios: process.env.EXPO_PUBLIC_RC_IOS_KEY || 'appl_fBHNNqNokYfBDLshjWAlXynxXrb',
   android: process.env.EXPO_PUBLIC_RC_ANDROID_KEY || 'goog_REPLACE_WITH_YOUR_REVENUECAT_ANDROID_KEY'
 };
 
@@ -41,16 +41,21 @@ export const isRevenueCatConfigured = () => {
   return Boolean(Purchases && key && !key.includes('REPLACE_WITH_YOUR'));
 };
 
-let initialized = false;
-
 export async function initPurchases() {
-  if (initialized) return;
+  if (globalThis.__flatscanPurchasesConfigured) return;
   if (!isRevenueCatConfigured()) return;
 
   try {
+    if (typeof Purchases.isConfigured === 'function') {
+      const alreadyConfigured = await Purchases.isConfigured();
+      if (alreadyConfigured) {
+        globalThis.__flatscanPurchasesConfigured = true;
+        return;
+      }
+    }
     const apiKey = getActiveRevenueCatKey();
     Purchases.configure({ apiKey });
-    initialized = true;
+    globalThis.__flatscanPurchasesConfigured = true;
   } catch (e) {
     console.warn('RevenueCat init warning:', e?.message || e);
   }
@@ -152,7 +157,7 @@ export async function restoreProPurchases() {
       needsConfig: true,
       message: cached === 'true'
         ? 'FlatScan Pro is already unlocked on this device.'
-        : 'Connect RevenueCat in purchases.js to restore App Store / Google Play purchases.'
+        : 'No previous FlatScan Pro purchase could be restored right now.'
     };
   }
 

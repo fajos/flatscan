@@ -409,11 +409,11 @@ function CamScannerMain() {
   const handleSmartOnDeviceScan = async () => {
     if (!NativeDocumentScanner || !NativeDocumentScanner.scanDocument) {
       Alert.alert(
-        'Native On-Device Scanner',
-        'Apple VisionKit / ML Kit on-device scanning activates automatically in a Development Build or TestFlight build.\n\nIn Expo Go, use "Open Camera" + the OpenCV AI Engine for full dewarping and wrinkle flattening.',
+        'Smart Auto-Scan',
+        'On-device Smart Auto-Scan is available in the standalone app build. You can use "Open Camera" to scan right now.',
         [
           { text: 'Cancel', style: 'cancel' },
-          { text: 'Open Camera Now', onPress: handleLaunchNativeCamera }
+          { text: 'Open Camera', onPress: handleLaunchNativeCamera }
         ]
       );
       return;

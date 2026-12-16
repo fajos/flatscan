@@ -29,7 +29,7 @@ export const PRIVACY_POLICY_SECTIONS = [
   {
     heading: '3. In-App Purchases & RevenueCat',
     body:
-      'FlatScan offers a one-time purchase ("FlatScan Pro") processed securely by Apple App Store or Google Play. We use RevenueCat to validate purchase receipts and restore your Pro unlock across devices signed into the same store account. RevenueCat processes anonymous app user IDs and transaction metadata solely to manage entitlements. We do not collect or store your payment card details.'
+      'FlatScan offers a one-time purchase ("FlatScan Pro") processed securely through your device’s official app store. We use RevenueCat to validate purchase receipts and restore your Pro unlock across devices signed into the same store account. RevenueCat processes anonymous app user IDs and transaction metadata solely to manage entitlements. We do not collect or store your payment card details.'
   },
   {
     heading: '4. Data Sharing & Advertising',
@@ -62,15 +62,15 @@ export const TERMS_OF_USE_SECTIONS = [
   {
     heading: '2. License Grant',
     body:
-      'FajosTech grants you a limited, non-exclusive, non-transferable, revocable license to use FlatScan on devices you own or control for personal or business document scanning, subject to Apple App Store and Google Play terms.'
+      'FajosTech grants you a limited, non-exclusive, non-transferable, revocable license to use FlatScan on devices you own or control for personal or business document scanning, subject to the applicable app store terms.'
   },
   {
     heading: '3. FlatScan Pro (One-Time Purchase)',
     body:
       '• FlatScan Pro is a one-time, non-consumable purchase (not a recurring subscription).\n' +
-      '• Payment is charged to your Apple ID or Google Play account at confirmation of purchase.\n' +
-      '• You may restore your Pro unlock at no extra charge on devices signed into the same Apple ID or Google account using "Restore Purchase".\n' +
-      '• Refunds are governed by Apple App Store or Google Play refund policies.'
+      '• Payment is charged to your app store account at confirmation of purchase.\n' +
+      '• You may restore your Pro unlock at no extra charge on devices signed into the same store account using "Restore Purchase".\n' +
+      '• Refunds are governed by your app store’s refund policies.'
   },
   {
     heading: '4. Your Content & Responsibility',
