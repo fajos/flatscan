@@ -13,12 +13,9 @@
       "infoPlist": {
         "NSCameraUsageDescription": "FlatScan needs camera access to scan documents.",
         "NSPhotoLibraryUsageDescription": "FlatScan needs photo library access to import documents.",
-        "ITSAppUsesNonExemptEncryption": false,
-        "NSAppTransportSecurity": {
-          "NSAllowsLocalNetworking": true
-        }
+        "ITSAppUsesNonExemptEncryption": false
       },
-      "buildNumber": "8"
+      "buildNumber": "9"
     },
     "android": {
       "package": "com.fajostech.flatscan",

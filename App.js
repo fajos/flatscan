@@ -20,7 +20,6 @@ import {
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import Constants from 'expo-constants';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
@@ -71,18 +70,6 @@ if (HAS_NATIVE_SCANNER) {
     NativeDocumentScanner = null;
   }
 }
-
-const getDefaultAiServerUrl = () => {
-  const hostUri =
-    Constants.expoConfig?.hostUri ||
-    Constants.manifest2?.extra?.expoGo?.debuggerHost ||
-    '';
-  const host = hostUri.split(':')[0];
-  if (host && /^\d+\.\d+\.\d+\.\d+$/.test(host)) {
-    return `http://${host}:5000`;
-  }
-  return 'http://192.168.100.3:5000';
-};
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
@@ -253,15 +240,9 @@ function CamScannerMain({ theme, onToggleTheme }) {
   const [imageLoading, setImageLoading] = useState(false);
   const [isAiProcessing, setIsAiProcessing] = useState(false);
   const [aiStatusText, setAiStatusText] = useState('');
-  const [currentFilter, setCurrentFilter] = useState('magic');
+  const [currentFilter, setCurrentFilter] = useState('original');
   const [filterAppliedOnServer, setFilterAppliedOnServer] = useState(false);
   const [rotationAngle, setRotationAngle] = useState(0);
-
-  // Smart Document Intelligence Options
-  const [aiServerUrl] = useState(getDefaultAiServerUrl);
-  const [aiOnline, setAiOnline] = useState(false);
-  const [enableDewarp, setEnableDewarp] = useState(true);
-  const [enableFlattenWrinkles, setEnableFlattenWrinkles] = useState(false);
 
   // FlatScan Pro (One-Time Purchase) State
   const [isPro, setIsPro] = useState(false);
@@ -361,28 +342,9 @@ function CamScannerMain({ theme, onToggleTheme }) {
   };
 
   // ==========================================
-  // Smart AI Engine Connectivity & Coordinate Mapping
+  // Purchases & Coordinate Mapping
   // ==========================================
-  const checkAiHealth = async (urlToCheck = aiServerUrl) => {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2500);
-      const res = await fetch(`${urlToCheck.replace(/\/$/, '')}/api/mobile/health`, {
-        signal: controller.signal
-      });
-      clearTimeout(timer);
-      const json = await res.json();
-      const ok = Boolean(json && json.success);
-      setAiOnline(ok);
-      return ok;
-    } catch (e) {
-      setAiOnline(false);
-      return false;
-    }
-  };
-
   useEffect(() => {
-    checkAiHealth();
     (async () => {
       await initPurchases();
       const unlocked = await checkProStatus();
@@ -486,47 +448,10 @@ function CamScannerMain({ theme, onToggleTheme }) {
     ]);
   };
 
-  const runAutoDetectCorners = async (uri, base64, imgW, imgH) => {
-    const w = imgW || rawImageSize.width;
-    const h = imgH || rawImageSize.height;
-    cornersDetectedRef.current = false;
-    resetCropCorners(w, h, 0.04);
-
-    try {
-      const b64 = await getBase64ForUri(uri, base64);
-      if (!b64 || !b64.startsWith('data:')) return;
-      setIsAiProcessing(true);
-      setAiStatusText('Detecting document edges...');
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      const res = await fetch(`${aiServerUrl.replace(/\/$/, '')}/api/mobile/detect`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image: b64 }),
-        signal: controller.signal
-      });
-      clearTimeout(timer);
-      const json = await res.json();
-      if (json && json.success && json.normalized_corners) {
-        setAiOnline(true);
-        const detW = json.width || w;
-        const detH = json.height || h;
-        setRawImageSize({ width: detW, height: detH });
-        setCurrentImageSize({ width: detW, height: detH });
-        cornersDetectedRef.current = true;
-        applyNormalizedCorners(json.normalized_corners, detW, detH);
-      }
-    } catch (e) {
-      setAiOnline(false);
-    } finally {
-      setIsAiProcessing(false);
-      setAiStatusText('');
-    }
-  };
-
   const openImageInCropEditor = (uri, base64, width, height) => {
     const w = width || 1000;
     const h = height || 1400;
+    cornersDetectedRef.current = false;
     setRawImageUri(uri);
     setRawImageBase64(base64 || null);
     setRawImageSize({ width: w, height: h });
@@ -539,11 +464,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
     setActiveSignature(null);
     setEditingPageIndex(null);
     setCurrentScreen('crop');
-    if (isPro) {
-      runAutoDetectCorners(uri, base64, w, h);
-    } else {
-      resetCropCorners(w, h, 0.04);
-    }
+    resetCropCorners(w, h, 0.04);
   };
 
   // Option 2: Native On-Device Scanner (Apple VisionKit on iOS / Google ML Kit on Android)
@@ -813,55 +734,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
       rawImageSize.height
     );
 
-    // 1. If Pro & optional AI server is online, run full OpenCV warp + dewarp + wrinkle flatten
-    if (isPro && aiOnline) {
-      try {
-        const b64 = await getBase64ForUri(sourceUri, sourceB64);
-        if (b64 && b64.startsWith('data:')) {
-          setIsAiProcessing(true);
-          setAiStatusText('Straightening, dewarping & flattening...');
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 12000);
-          const res = await fetch(`${aiServerUrl.replace(/\/$/, '')}/api/mobile/process`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              image: b64,
-              normalized_corners: normCorners,
-              dewarp: enableDewarp,
-              deskew: true,
-              flatten_wrinkles: enableFlattenWrinkles,
-              filter: 'original'
-            }),
-            signal: controller.signal
-          });
-          clearTimeout(timer);
-          const json = await res.json();
-
-          if (json && json.success && json.image) {
-            setAiOnline(true);
-            if (json.width && json.height) {
-              setCurrentImageSize({ width: json.width, height: json.height });
-            }
-            setFlattenedImageUri(json.image);
-            setFlattenedImageBase64(json.image);
-            setCurrentImageUri(json.image);
-            setCurrentImageBase64(json.image);
-            setCurrentFilter('original');
-            setFilterAppliedOnServer(false);
-            setCurrentScreen('enhance');
-            return;
-          }
-        }
-      } catch (e) {
-        setAiOnline(false);
-      } finally {
-        setIsAiProcessing(false);
-        setAiStatusText('');
-      }
-    }
-
-    // 2. Always perform real on-device pixel crop to the user's 4-corner selection (100% offline!)
+    // Perform real on-device pixel crop to the user's 4-corner selection (100% offline)
     try {
       setIsAiProcessing(true);
       setAiStatusText('Cropping document...');
@@ -907,7 +780,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
         setFlattenedImageBase64(croppedB64);
         setCurrentImageUri(cropped.uri);
         setCurrentImageBase64(croppedB64);
-        setCurrentFilter(isPro && enableFlattenWrinkles ? 'magic' : 'original');
+        setCurrentFilter('original');
         setFilterAppliedOnServer(false);
         setCurrentScreen('enhance');
         return;
@@ -923,12 +796,12 @@ function CamScannerMain({ theme, onToggleTheme }) {
     setFlattenedImageBase64(sourceB64);
     setCurrentImageUri(sourceUri);
     setCurrentImageBase64(sourceB64);
-    setCurrentFilter(isPro ? 'magic' : 'original');
+    setCurrentFilter('original');
     setFilterAppliedOnServer(false);
     setCurrentScreen('enhance');
   };
 
-  const handleSelectFilter = async (filterId) => {
+  const handleSelectFilter = (filterId) => {
     const filterDef = FILTERS.find((f) => f.id === filterId);
     if (filterDef?.pro && !isPro) {
       openPaywall(`${filterDef.name} Filter`);
@@ -936,105 +809,10 @@ function CamScannerMain({ theme, onToggleTheme }) {
     }
 
     setCurrentFilter(filterId);
-
-    if (filterId === 'original') {
-      if (flattenedImageUri) {
-        setCurrentImageUri(flattenedImageUri);
-        setCurrentImageBase64(flattenedImageBase64);
-      }
-      setFilterAppliedOnServer(false);
-      return;
-    }
-
-    if (!aiOnline || !isPro) {
-      setFilterAppliedOnServer(false);
-      return;
-    }
-
-    const baseUri = flattenedImageUri || currentImageUri;
-    const baseB64 = flattenedImageBase64 || currentImageBase64;
-    try {
-      const b64 = await getBase64ForUri(baseUri, baseB64);
-      if (!b64 || !b64.startsWith('data:')) return;
-      setIsAiProcessing(true);
-      setAiStatusText(`Applying ${FILTERS.find((f) => f.id === filterId)?.name || filterId}...`);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 12000);
-      const res = await fetch(`${aiServerUrl.replace(/\/$/, '')}/api/mobile/process`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          image: b64,
-          skip_warp: true,
-          dewarp: false,
-          deskew: false,
-          flatten_wrinkles: false,
-          filter: filterId
-        }),
-        signal: controller.signal
-      });
-      clearTimeout(timer);
-      const json = await res.json();
-      if (json && json.success && json.image) {
-        setCurrentImageUri(json.image);
-        setCurrentImageBase64(json.image);
-        setFilterAppliedOnServer(true);
-      } else {
-        setFilterAppliedOnServer(false);
-      }
-    } catch (e) {
-      setFilterAppliedOnServer(false);
-    } finally {
-      setIsAiProcessing(false);
-      setAiStatusText('');
-    }
-  };
-
-  const handleAiDewarpCurrent = async () => {
-    const baseUri = flattenedImageUri || currentImageUri;
-    const baseB64 = flattenedImageBase64 || currentImageBase64;
-    try {
-      const b64 = await getBase64ForUri(baseUri, baseB64);
-      if (!b64 || !b64.startsWith('data:')) return;
-      setIsAiProcessing(true);
-      setAiStatusText('Flattening wrinkles & straightening bent page...');
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15000);
-      const res = await fetch(`${aiServerUrl.replace(/\/$/, '')}/api/mobile/process`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          image: b64,
-          skip_warp: true,
-          dewarp: true,
-          deskew: true,
-          flatten_wrinkles: true,
-          filter: currentFilter
-        }),
-        signal: controller.signal
-      });
-      clearTimeout(timer);
-      const json = await res.json();
-      if (json && json.success && json.image) {
-        setAiOnline(true);
-        setFlattenedImageUri(json.image);
-        setFlattenedImageBase64(json.image);
-        setCurrentImageUri(json.image);
-        setCurrentImageBase64(json.image);
-        setFilterAppliedOnServer(currentFilter !== 'original');
-        Alert.alert('Document Flattened', 'Wrinkles, shadows, and page curvature have been straightened.');
-      }
-    } catch (e) {
-      // Seamless on-device fallback: apply No Shadow / Magic Color GPU filter locally
-      setCurrentFilter('no_shadow');
-      setFilterAppliedOnServer(false);
-      Alert.alert(
-        'Document Enhanced',
-        'Applied on-device shadow & wrinkle reduction filter.'
-      );
-    } finally {
-      setIsAiProcessing(false);
-      setAiStatusText('');
+    setFilterAppliedOnServer(false);
+    if (flattenedImageUri) {
+      setCurrentImageUri(flattenedImageUri);
+      setCurrentImageBase64(flattenedImageBase64);
     }
   };
 
@@ -1617,11 +1395,11 @@ function CamScannerMain({ theme, onToggleTheme }) {
           >
             {[
               '✨ Smart Auto-Scan (Live Edge Detection & Straightening)',
-              '📐 AI Bent-Page Dewarping & Wrinkle/Shadow Flattening',
-              '📄 Unlimited Multi-Page PDF Exports',
-              '🎨 Pro Filters (Magic Color, B&W 2, No Shadow)',
               '🪪 Exact-Size ID Card Scanner (Front & Back)',
+              '📄 Unlimited Multi-Page PDF Exports',
+              '🎨 Pro Filters (Magic Color, B&W 2, No Shadow & Invert)',
               '✍️ Finger Signatures & Custom Security Watermarks',
+              '🔒 100% On-Device & Offline — Total Privacy',
               '🚫 No Recurring Fees — Yours Forever'
             ].map((item, i) => (
               <Text key={i} style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '500' }}>
@@ -1783,7 +1561,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
           <View style={styles.bannerCard}>
             <Text style={styles.bannerTitle}>Smart Document Capture</Text>
             <Text style={styles.bannerDesc}>
-              Auto-edge detection, bent-page dewarping, wrinkle & shadow flattening, and multi-page PDF export.
+              Live auto-edge detection, perspective straightening, exact-size ID scanning, and multi-page PDF export — 100% on-device.
             </Text>
 
             {/* Native On-Device Smart Scanner CTA (Pro Selling Point) */}
@@ -2717,84 +2495,51 @@ function CamScannerMain({ theme, onToggleTheme }) {
           </View>
         </View>
 
-        {/* Smart Dewarp & Wrinkle Flattening Toggles (Pro AI Features) */}
-        <View style={{ flexDirection: 'row', gap: 10, paddingHorizontal: 16, marginBottom: 4 }}>
+        {/* Quick On-Device Smart Auto-Scan Shortcut */}
+        <View style={{ paddingHorizontal: 16, marginBottom: 6 }}>
           <TouchableOpacity
             style={[
               styles.choicePill,
-              isPro && enableDewarp && styles.choicePillActive,
-              !isPro && { borderColor: 'rgba(245, 158, 11, 0.4)' },
-              { paddingVertical: 10, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 6 }
+              {
+                backgroundColor: isPro ? 'rgba(16, 185, 129, 0.14)' : theme.cardAlt,
+                borderColor: isPro ? '#10B981' : 'rgba(245, 158, 11, 0.45)',
+                paddingVertical: 11,
+                flexDirection: 'row',
+                justifyContent: 'center',
+                alignItems: 'center',
+                gap: 6
+              }
             ]}
-            onPress={() =>
-              requirePro('AI Bent-Page Dewarping', () => setEnableDewarp((v) => !v))
-            }
+            onPress={() => requirePro('Smart Auto-Scan', handleSmartOnDeviceScan)}
+            disabled={isAiProcessing}
           >
             <Text
               style={[
                 styles.choicePillText,
-                isPro && enableDewarp && styles.choicePillTextActive
+                { color: isPro ? '#10B981' : theme.text }
               ]}
             >
-              📐 Dewarp {isPro ? (enableDewarp ? 'ON' : 'OFF') : ''}
-            </Text>
-            {!isPro && <ProLockBadge compact />}
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[
-              styles.choicePill,
-              isPro && enableFlattenWrinkles && styles.choicePillActive,
-              !isPro && { borderColor: 'rgba(245, 158, 11, 0.4)' },
-              { paddingVertical: 10, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 6 }
-            ]}
-            onPress={() =>
-              requirePro('AI Wrinkle & Shadow Flattening', () =>
-                setEnableFlattenWrinkles((v) => !v)
-              )
-            }
-          >
-            <Text
-              style={[
-                styles.choicePillText,
-                isPro && enableFlattenWrinkles && styles.choicePillTextActive
-              ]}
-            >
-              📄 Flatten {isPro ? (enableFlattenWrinkles ? 'ON' : 'OFF') : ''}
+              ✨ Use Smart Auto-Scan (Auto-Edge & Straighten)
             </Text>
             {!isPro && <ProLockBadge compact />}
           </TouchableOpacity>
         </View>
 
-        {/* Bottom Actions */}
+        {/* Bottom Actions: 100% On-Device Crop Controls */}
         <View style={styles.cropBottomBar}>
           <TouchableOpacity
-            style={[
-              styles.cropActionBtn,
-              { flexDirection: 'row', alignItems: 'center', gap: 6 },
-              !isPro && { borderWidth: 1, borderColor: 'rgba(245, 158, 11, 0.4)' }
-            ]}
-            onPress={() =>
-              requirePro('AI Auto-Edge Detection', () =>
-                runAutoDetectCorners(
-                  rawImageUri || currentImageUri,
-                  rawImageBase64 || currentImageBase64,
-                  rawImageSize.width,
-                  rawImageSize.height
-                )
-              )
-            }
+            style={styles.cropActionBtn}
+            onPress={() => resetCropCorners(rawImageSize.width, rawImageSize.height, 0.04)}
             disabled={isAiProcessing}
           >
-            <Text style={styles.cropActionText}>✨ Auto Detect</Text>
-            {!isPro && <ProLockBadge compact />}
+            <Text style={styles.cropActionText}>↺ Reset Frame</Text>
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.cropActionBtn}
             onPress={handleSelectAllCrop}
             disabled={isAiProcessing}
           >
-            <Text style={styles.cropActionText}>Select All</Text>
+            <Text style={styles.cropActionText}>⛶ Select All</Text>
           </TouchableOpacity>
         </View>
 
@@ -3034,23 +2779,8 @@ function CamScannerMain({ theme, onToggleTheme }) {
           })()}
         </View>
 
-        {/* Tools Row: Flatten, Rotate, Signature, Watermark */}
+        {/* Tools Row: Rotate, Signature, Watermark (100% On-Device) */}
         <View style={styles.toolsRow}>
-          <TouchableOpacity
-            style={[
-              styles.toolBtn,
-              { flexDirection: 'row', alignItems: 'center', gap: 5 },
-              !isPro && { borderWidth: 1, borderColor: 'rgba(245, 158, 11, 0.35)' }
-            ]}
-            onPress={() =>
-              requirePro('AI Dewarp & Wrinkle Flattening', handleAiDewarpCurrent)
-            }
-            disabled={isAiProcessing}
-          >
-            <Text style={styles.toolBtnText}>✨ Flatten</Text>
-            {!isPro && <ProLockBadge compact />}
-          </TouchableOpacity>
-
           <TouchableOpacity
             style={styles.toolBtn}
             onPress={() => setRotationAngle((prev) => (prev + 90) % 360)}
