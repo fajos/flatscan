@@ -9,7 +9,7 @@
       "distribution": "internal",
       "env": {
         "EXPO_PUBLIC_APP_ENV": "development",
-        "EXPO_PUBLIC_API_URL": "https://flatscan-api.onrender.com"
+        "EXPO_PUBLIC_API_URL": "https://flatscan-api-gpedetgbfhf0dca4.westus3-01.azurewebsites.net"
       },
       "ios": {
         "simulator": false
@@ -19,14 +19,14 @@
       "distribution": "internal",
       "env": {
         "EXPO_PUBLIC_APP_ENV": "preview",
-        "EXPO_PUBLIC_API_URL": "https://flatscan-api.onrender.com"
+        "EXPO_PUBLIC_API_URL": "https://flatscan-api-gpedetgbfhf0dca4.westus3-01.azurewebsites.net"
       }
     },
     "production": {
       "autoIncrement": true,
       "env": {
         "EXPO_PUBLIC_APP_ENV": "production",
-        "EXPO_PUBLIC_API_URL": "https://flatscan-api.onrender.com"
+        "EXPO_PUBLIC_API_URL": "https://flatscan-api-gpedetgbfhf0dca4.westus3-01.azurewebsites.net"
       }
     }
   },

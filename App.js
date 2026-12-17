@@ -19,6 +19,7 @@ import {
   useColorScheme
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as SecureStore from 'expo-secure-store';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
@@ -157,6 +158,13 @@ function ProLockBadge({ compact = false }) {
 }
 
 const THEME_STORAGE_KEY = '@flatscan_theme_v1';
+const SAVED_DOC_STORAGE_KEY = '@flatscan_saved_doc_v1';
+const FREE_PRO_SCANS_KEY = '@flatscan_free_pro_scans_used_v1';
+const FREE_PRO_SCANS_KEYCHAIN_KEY = 'flatscan_free_pro_scans_used_v1';
+const FREE_PRO_SCANS_LIMIT = 3;
+const PAGES_DIR = FileSystem.documentDirectory
+  ? `${FileSystem.documentDirectory}flatscan_pages/`
+  : null;
 
 const THEMES = {
   dark: {
@@ -246,6 +254,120 @@ function CamScannerMain({ theme, onToggleTheme }) {
   const [currentScreen, setCurrentScreen] = useState('home');
   const [docTitle, setDocTitle] = useState('Document_001');
   const [pages, setPages] = useState([]);
+  const storageHydratedRef = useRef(false);
+
+  // Permanently save any scanned image (file URI or base64 data URI) into
+  // FileSystem.documentDirectory so iOS/Android never wipes it between restarts.
+  const persistImageFile = async (uri, base64, prefix = 'page') => {
+    if (!PAGES_DIR) return uri;
+    if (uri && uri.startsWith(PAGES_DIR)) return uri;
+    try {
+      await FileSystem.makeDirectoryAsync(PAGES_DIR, { intermediates: true });
+      const fileName = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.jpg`;
+      const destUri = `${PAGES_DIR}${fileName}`;
+      const b64Source =
+        (base64 && base64.length > 32 ? base64 : null) ||
+        (uri && uri.startsWith('data:') ? uri : null);
+      if (b64Source) {
+        const cleanB64 = b64Source.includes(',') ? b64Source.split(',')[1] : b64Source;
+        await FileSystem.writeAsStringAsync(destUri, cleanB64, {
+          encoding: FileSystem.EncodingType.Base64
+        });
+        return destUri;
+      }
+      if (uri && uri.startsWith('file://')) {
+        await FileSystem.copyAsync({ from: uri, to: destUri });
+        return destUri;
+      }
+      if (uri && uri.startsWith('http')) {
+        const dl = await FileSystem.downloadAsync(uri, destUri);
+        return dl.uri;
+      }
+      return uri;
+    } catch (e) {
+      return uri;
+    }
+  };
+
+  // Hydrate saved document title, pages & free Pro scan count (Keychain + AsyncStorage) on startup
+  useEffect(() => {
+    (async () => {
+      try {
+        let keychainUsed = 0;
+        let asyncUsed = 0;
+        try {
+          const kcRaw = await SecureStore.getItemAsync(FREE_PRO_SCANS_KEYCHAIN_KEY);
+          if (kcRaw !== null) {
+            const n = parseInt(kcRaw, 10);
+            if (!Number.isNaN(n) && n >= 0) keychainUsed = n;
+          }
+        } catch (e) {
+          // SecureStore unavailable on web or simulator fallback
+        }
+        const usedRaw = await AsyncStorage.getItem(FREE_PRO_SCANS_KEY);
+        if (usedRaw !== null) {
+          const n = parseInt(usedRaw, 10);
+          if (!Number.isNaN(n) && n >= 0) asyncUsed = n;
+        }
+        const highestUsed = Math.min(FREE_PRO_SCANS_LIMIT, Math.max(keychainUsed, asyncUsed));
+        if (highestUsed > 0) {
+          setFreeProScansUsed(highestUsed);
+          // Sync both stores so reinstalls preserve the exact count
+          SecureStore.setItemAsync(FREE_PRO_SCANS_KEYCHAIN_KEY, String(highestUsed)).catch(() => {});
+          AsyncStorage.setItem(FREE_PRO_SCANS_KEY, String(highestUsed)).catch(() => {});
+        }
+        const raw = await AsyncStorage.getItem(SAVED_DOC_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.docTitle && typeof parsed.docTitle === 'string') {
+            setDocTitle(parsed.docTitle);
+          }
+          if (Array.isArray(parsed?.pages) && parsed.pages.length > 0) {
+            const validPages = [];
+            for (const p of parsed.pages) {
+              if (!p?.uri) continue;
+              if (p.uri.startsWith('file://')) {
+                try {
+                  const info = await FileSystem.getInfoAsync(p.uri);
+                  if (!info.exists) continue;
+                } catch (e) {
+                  continue;
+                }
+              }
+              validPages.push(p);
+            }
+            if (validPages.length > 0) {
+              setPages(validPages);
+            }
+          }
+        }
+      } catch (e) {
+        // ignore storage read error
+      } finally {
+        storageHydratedRef.current = true;
+      }
+    })();
+  }, []);
+
+  // Automatically persist pages metadata & docTitle whenever they change
+  useEffect(() => {
+    if (!storageHydratedRef.current) return;
+    (async () => {
+      try {
+        const lightweightPages = pages.map((p) => ({
+          ...p,
+          base64: null,
+          backBase64: null
+        }));
+        await AsyncStorage.setItem(
+          SAVED_DOC_STORAGE_KEY,
+          JSON.stringify({ docTitle, pages: lightweightPages })
+        );
+      } catch (e) {
+        // ignore storage write error
+      }
+    })();
+  }, [pages, docTitle]);
 
   // Active editing image & base64 representation
   const [rawImageUri, setRawImageUri] = useState(null);
@@ -264,8 +386,12 @@ function CamScannerMain({ theme, onToggleTheme }) {
   const [filterAppliedOnServer, setFilterAppliedOnServer] = useState(false);
   const [rotationAngle, setRotationAngle] = useState(0);
 
-  // FlatScan Pro (One-Time Purchase) State
+  // FlatScan Pro (One-Time Purchase) + 3 Free Pro Scans Trial State
   const [isPro, setIsPro] = useState(false);
+  const [freeProScansUsed, setFreeProScansUsed] = useState(0);
+  const freeProScansLeft = Math.max(0, FREE_PRO_SCANS_LIMIT - freeProScansUsed);
+  const hasProScanAccess = isPro || freeProScansLeft > 0;
+  const pendingFreeProScanRef = useRef(false);
   const [proPrice, setProPrice] = useState(DEFAULT_PRO_PRICE);
   const [showPaywallModal, setShowPaywallModal] = useState(false);
   const [paywallFeature, setPaywallFeature] = useState('');
@@ -403,8 +529,26 @@ function CamScannerMain({ theme, onToggleTheme }) {
     }
   };
 
+  const consumeFreeProScan = () => {
+    if (isPro) return;
+    setFreeProScansUsed((prev) => {
+      const next = Math.min(FREE_PRO_SCANS_LIMIT, prev + 1);
+      SecureStore.setItemAsync(FREE_PRO_SCANS_KEYCHAIN_KEY, String(next)).catch(() => {});
+      AsyncStorage.setItem(FREE_PRO_SCANS_KEY, String(next)).catch(() => {});
+      return next;
+    });
+  };
+
   const requirePro = (featureLabel, onAllowed) => {
     if (isPro) {
+      onAllowed();
+    } else {
+      openPaywall(featureLabel);
+    }
+  };
+
+  const requireProOrFreeScan = (featureLabel, onAllowed) => {
+    if (hasProScanAccess) {
       onAllowed();
     } else {
       openPaywall(featureLabel);
@@ -499,7 +643,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
           );
           if (compact?.base64) {
             const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 9000);
+            const timer = setTimeout(() => controller.abort(), 20000);
             const res = await fetch(`${CLOUD_API_URL}/api/mobile/detect`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -541,6 +685,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
     const w = width || 1000;
     const h = height || 1400;
     cornersDetectedRef.current = false;
+    pendingFreeProScanRef.current = false;
     setRawImageUri(uri);
     setRawImageBase64(base64 || null);
     setRawImageSize({ width: w, height: h });
@@ -553,8 +698,12 @@ function CamScannerMain({ theme, onToggleTheme }) {
     setActiveSignature(null);
     setEditingPageIndex(null);
     setCurrentScreen('crop');
-    // Smart auto-detection runs automatically by default on-device (100% offline)
-    runOnDeviceAutoDetect(uri, w, h);
+    // Smart auto-detection runs automatically by default for Pro & 3 Free Pro Scans
+    if (hasProScanAccess) {
+      runOnDeviceAutoDetect(uri, w, h);
+    } else {
+      resetCropCorners(w, h, 0.04);
+    }
   };
 
   // Option 2: Native On-Device Scanner (Apple VisionKit on iOS / Google ML Kit on Android)
@@ -593,6 +742,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
 
       if (status === 'success' && scannedImages && scannedImages.length > 0) {
         if (scannedImages.length === 1) {
+          pendingFreeProScanRef.current = !isPro;
           const scannedUri = scannedImages[0];
           Image.getSize(
             scannedUri,
@@ -616,14 +766,14 @@ function CamScannerMain({ theme, onToggleTheme }) {
           setEditingPageIndex(null);
           setCurrentScreen('enhance');
         } else {
-          // User scanned multiple pages in one Smart Auto-Scan session -> add all pages
+          // User scanned multiple pages in one Smart Auto-Scan session -> persist & add all pages
           const newPages = await Promise.all(
             scannedImages.map(async (uri, idx) => {
-              const b64 = await getBase64ForUri(uri, null);
+              const savedUri = await persistImageFile(uri, null, `scan_${idx}`);
               return {
                 id: `page_${Date.now()}_${idx}`,
-                uri,
-                base64: b64,
+                uri: savedUri,
+                base64: null,
                 filter: 'original',
                 filterBaked: false,
                 rotation: 0,
@@ -632,6 +782,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
             })
           );
           setPages((prev) => [...prev, ...newPages]);
+          consumeFreeProScan();
           setCurrentScreen('home');
           Alert.alert(
             'Pages Added',
@@ -824,10 +975,10 @@ function CamScannerMain({ theme, onToggleTheme }) {
       rawImageSize.height
     );
 
-    // 1. Primary: HTTPS OpenCV Cloud API for true 4-point perspective straightening + dewarp
+    // 1. Primary (Pro / Free Pro Scan): HTTPS OpenCV Cloud API for true 4-point straightening + dewarp
     try {
       setIsAiProcessing(true);
-      setAiStatusText(CLOUD_API_URL ? 'Straightening document...' : 'Cropping document...');
+      setAiStatusText(hasProScanAccess && CLOUD_API_URL ? 'Straightening document...' : 'Cropping document...');
       let localUri = sourceUri;
       if (localUri && localUri.startsWith('http') && FileSystem.cacheDirectory) {
         const dlPath = `${FileSystem.cacheDirectory}flatscan_src_${Date.now()}.jpg`;
@@ -836,7 +987,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
       }
 
       if (localUri) {
-        if (CLOUD_API_URL && CLOUD_API_URL.startsWith('https://')) {
+        if (hasProScanAccess && CLOUD_API_URL && CLOUD_API_URL.startsWith('https://')) {
           try {
             const prepared = await ImageManipulator.manipulateAsync(
               localUri,
@@ -845,7 +996,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
             );
             if (prepared?.base64) {
               const controller = new AbortController();
-              const timer = setTimeout(() => controller.abort(), 14000);
+              const timer = setTimeout(() => controller.abort(), 22000);
               const res = await fetch(`${CLOUD_API_URL}/api/mobile/process`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -862,6 +1013,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
               clearTimeout(timer);
               const json = await res.json();
               if (json && json.success && json.image) {
+                pendingFreeProScanRef.current = !isPro;
                 if (json.width && json.height) {
                   setCurrentImageSize({ width: json.width, height: json.height });
                 }
@@ -953,11 +1105,12 @@ function CamScannerMain({ theme, onToggleTheme }) {
   // ==========================================
   // Enhancement Studio & Page Management
   // ==========================================
-  const handleSavePage = () => {
+  const handleSavePage = async () => {
+    const savedUri = await persistImageFile(currentImageUri, currentImageBase64, 'page');
     const pageData = {
       id: editingPageIndex !== null && pages[editingPageIndex] ? pages[editingPageIndex].id : 'page_' + Date.now(),
-      uri: currentImageUri,
-      base64: currentImageBase64,
+      uri: savedUri,
+      base64: null,
       width: currentImageSize.width,
       height: currentImageSize.height,
       filter: currentFilter,
@@ -976,11 +1129,15 @@ function CamScannerMain({ theme, onToggleTheme }) {
       setPages((prev) => prev.map((item, i) => (i === editingPageIndex ? pageData : item)));
       setEditingPageIndex(null);
       setCurrentScreen('home');
-      Alert.alert('Page Updated', 'Your changes have been saved.');
+      Alert.alert('Page Updated', 'Your changes have been saved on-device.');
     } else {
+      if (pendingFreeProScanRef.current) {
+        consumeFreeProScan();
+        pendingFreeProScanRef.current = false;
+      }
       setPages((prev) => [...prev, pageData]);
       setCurrentScreen('home');
-      Alert.alert('Page Saved', 'Document page has been saved to your session.');
+      Alert.alert('Page Saved', 'Document page has been saved on-device.');
     }
   };
 
@@ -1005,6 +1162,15 @@ function CamScannerMain({ theme, onToggleTheme }) {
   };
 
   const handleDeletePage = (index) => {
+    const toRemove = pages[index];
+    if (toRemove && PAGES_DIR) {
+      if (toRemove.uri && toRemove.uri.startsWith(PAGES_DIR)) {
+        FileSystem.deleteAsync(toRemove.uri, { idempotent: true }).catch(() => {});
+      }
+      if (toRemove.backUri && toRemove.backUri.startsWith(PAGES_DIR)) {
+        FileSystem.deleteAsync(toRemove.backUri, { idempotent: true }).catch(() => {});
+      }
+    }
     setPages((prev) => {
       const next = prev.filter((_, i) => i !== index);
       if (previewPageIndex !== null) {
@@ -1111,23 +1277,85 @@ function CamScannerMain({ theme, onToggleTheme }) {
       const cropW = Math.max(50, Math.min(photoW - originX, Math.round(ID_FRAME_W / scale)));
       const cropH = Math.max(50, Math.min(photoH - originY, Math.round(ID_FRAME_H / scale)));
 
-      const cropped = await ImageManipulator.manipulateAsync(
-        upright.uri,
-        [{ crop: { originX, originY, width: cropW, height: cropH } }],
-        {
-          compress: 0.94,
-          format: ImageManipulator.SaveFormat.JPEG,
-          base64: true
-        }
-      );
+      let finalUri = null;
+      let finalB64 = null;
 
-      const b64 = cropped.base64 ? `data:image/jpeg;base64,${cropped.base64}` : null;
+      // 3. Primary: Send padded cutout region to Azure OpenCV API to auto-detect the
+      // exact 4 corners of the ID card, remove desk margins, and perspective-straighten it
+      if (CLOUD_API_URL && CLOUD_API_URL.startsWith('https://')) {
+        try {
+          const padX = Math.round(cropW * 0.14);
+          const padY = Math.round(cropH * 0.22);
+          const pOriginX = Math.max(0, originX - padX);
+          const pOriginY = Math.max(0, originY - padY);
+          const pCropW = Math.max(80, Math.min(photoW - pOriginX, cropW + padX * 2));
+          const pCropH = Math.max(80, Math.min(photoH - pOriginY, cropH + padY * 2));
+
+          const padded = await ImageManipulator.manipulateAsync(
+            upright.uri,
+            [
+              { crop: { originX: pOriginX, originY: pOriginY, width: pCropW, height: pCropH } },
+              { resize: { width: 1200 } }
+            ],
+            {
+              compress: 0.9,
+              format: ImageManipulator.SaveFormat.JPEG,
+              base64: true
+            }
+          );
+
+          if (padded?.base64) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 22000);
+            const res = await fetch(`${CLOUD_API_URL}/api/mobile/process`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                image: `data:image/jpeg;base64,${padded.base64}`,
+                dewarp: false,
+                deskew: true,
+                flatten_wrinkles: false,
+                filter: 'original'
+              }),
+              signal: controller.signal
+            });
+            clearTimeout(timer);
+            const json = await res.json();
+            if (json && json.success && json.image && json.width && json.height) {
+              const aspect = json.width / Math.max(json.height, 1);
+              // Sanity check: valid landscape ID card proportions (~1.586:1)
+              if (aspect >= 1.2 && aspect <= 2.1) {
+                finalUri = json.image;
+                finalB64 = json.image;
+              }
+            }
+          }
+        } catch (cloudErr) {
+          // Seamless fallback to exact guided-frame crop below if offline
+        }
+      }
+
+      // 4. Fallback: Exact guided green-frame crop (100% offline)
+      if (!finalUri) {
+        const cropped = await ImageManipulator.manipulateAsync(
+          upright.uri,
+          [{ crop: { originX, originY, width: cropW, height: cropH } }],
+          {
+            compress: 0.94,
+            format: ImageManipulator.SaveFormat.JPEG,
+            base64: true
+          }
+        );
+        finalUri = cropped.uri;
+        finalB64 = cropped.base64 ? `data:image/jpeg;base64,${cropped.base64}` : null;
+      }
+
       if (idCaptureSide === 'front') {
-        setIdFrontUri(cropped.uri);
-        setIdFrontBase64(b64);
+        setIdFrontUri(finalUri);
+        setIdFrontBase64(finalB64);
       } else {
-        setIdBackUri(cropped.uri);
-        setIdBackBase64(b64);
+        setIdBackUri(finalUri);
+        setIdBackBase64(finalB64);
       }
 
       setCurrentScreen('idcard');
@@ -1184,22 +1412,28 @@ function CamScannerMain({ theme, onToggleTheme }) {
     }
   };
 
-  const handleSaveIdCard = () => {
+  const handleSaveIdCard = async () => {
     if (!idFrontUri) {
       Alert.alert('Scan Front Side', 'Please scan at least the Front side of the ID card.');
       return;
     }
 
+    const savedFrontUri = await persistImageFile(idFrontUri, idFrontBase64, 'id_front');
+    const savedBackUri = idBackUri
+      ? await persistImageFile(idBackUri, idBackBase64, 'id_back')
+      : null;
+
     const idCardPage = {
       id: 'idcard_' + Date.now(),
-      uri: idFrontUri,
-      base64: idFrontBase64,
-      backUri: idBackUri || null,
-      backBase64: idBackBase64 || null,
+      uri: savedFrontUri,
+      base64: null,
+      backUri: savedBackUri,
+      backBase64: null,
       isIdCard: true,
       filter: 'original'
     };
 
+    consumeFreeProScan();
     setPages((prev) => [...prev, idCardPage]);
     setIdFrontUri(null);
     setIdFrontBase64(null);
@@ -1208,7 +1442,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
     setCurrentScreen('home');
     Alert.alert(
       'ID Card Saved',
-      'Saved at exact ID card dimensions with no extra borders.'
+      'Saved on-device at exact ID card dimensions.'
     );
   };
 
@@ -1350,17 +1584,29 @@ function CamScannerMain({ theme, onToggleTheme }) {
     }
   };
 
+  // Quick direct Share helper (opens native Share Sheet directly)
+  const handleQuickShareDocument = () => {
+    if (pages.length === 0) {
+      Alert.alert('No Pages', 'Scan or add at least one page to share.');
+      return;
+    }
+    Alert.alert(
+      `Share ${docTitle || 'Document'}`,
+      'Choose how you want to share directly:',
+      [
+        { text: '📄 Share as PDF', onPress: handleExportPDF },
+        { text: '🖼️ Share as Image', onPress: () => handleExportImage(pages.length === 1 ? 0 : null) },
+        { text: 'Cancel', style: 'cancel' }
+      ]
+    );
+  };
+
   // ==========================================
   // Multi-Page PDF Generation & Sharing (Base64 Inline)
   // ==========================================
   const handleExportPDF = async () => {
     if (pages.length === 0) {
       Alert.alert('No Pages', 'Please scan or add at least one page to export a PDF.');
-      return;
-    }
-
-    if (pages.length > 1 && !isPro) {
-      openPaywall(`Multi-Page PDF Export (${pages.length} pages)`);
       return;
     }
 
@@ -1630,11 +1876,10 @@ function CamScannerMain({ theme, onToggleTheme }) {
           >
             {[
               '✨ Smart Auto-Scan (Live Edge Detection & Straightening)',
+              '📐 Auto-Detect & Perspective Straightening on Photos',
               '🪪 Exact-Size ID Card Scanner (Front & Back)',
-              '📄 Unlimited Multi-Page PDF & High-Res Image Exports',
               '🎨 Pro Filters (Magic Color, B&W 2, No Shadow & Invert)',
               '✍️ Finger Signatures & Custom Security Watermarks',
-              '🔒 100% On-Device & Offline — Total Privacy',
               '🚫 No Recurring Fees — Yours Forever'
             ].map((item, i) => (
               <Text key={i} style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '500' }}>
@@ -1796,8 +2041,46 @@ function CamScannerMain({ theme, onToggleTheme }) {
           <View style={styles.bannerCard}>
             <Text style={styles.bannerTitle}>Smart Document Capture</Text>
             <Text style={styles.bannerDesc}>
-              Auto-edge detection, perspective straightening, exact-size ID scanning, and PDF or Image export — 100% on-device.
+              Auto-edge detection, perspective straightening, exact-size ID scanning, and PDF or Image export.
             </Text>
+
+            {/* Free Pro Scans Trial Pill (visible for Free users) */}
+            {!isPro && (
+              <TouchableOpacity
+                onPress={() => openPaywall('Unlimited Smart Scans & Pro Tools')}
+                activeOpacity={0.8}
+                style={{
+                  backgroundColor:
+                    freeProScansLeft > 0
+                      ? 'rgba(16, 185, 129, 0.14)'
+                      : 'rgba(245, 158, 11, 0.14)',
+                  borderColor:
+                    freeProScansLeft > 0
+                      ? 'rgba(16, 185, 129, 0.45)'
+                      : 'rgba(245, 158, 11, 0.45)',
+                  borderWidth: 1,
+                  borderRadius: 8,
+                  paddingVertical: 7,
+                  paddingHorizontal: 10,
+                  marginBottom: 10,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center'
+                }}
+              >
+                <Text
+                  style={{
+                    color: freeProScansLeft > 0 ? '#10B981' : '#F59E0B',
+                    fontSize: 12,
+                    fontWeight: '700'
+                  }}
+                >
+                  {freeProScansLeft > 0
+                    ? `🎁 ${freeProScansLeft} of ${FREE_PRO_SCANS_LIMIT} Free Pro Smart Scans Left`
+                    : '⚡ Free Pro Scans Used — Tap to Unlock Unlimited Forever'}
+                </Text>
+              </TouchableOpacity>
+            )}
 
             {/* Native On-Device Smart Scanner CTA (Pro Selling Point) */}
             <TouchableOpacity
@@ -1813,14 +2096,17 @@ function CamScannerMain({ theme, onToggleTheme }) {
                 marginBottom: 10
               }}
               onPress={() =>
-                requirePro('Smart Auto-Scan (Auto-Edge & Straightening)', handleSmartOnDeviceScan)
+                requireProOrFreeScan(
+                  'Smart Auto-Scan (Auto-Edge & Straightening)',
+                  handleSmartOnDeviceScan
+                )
               }
               activeOpacity={0.85}
             >
               <Text style={{ color: '#FFFFFF', fontWeight: 'bold', fontSize: 15 }}>
                 ✨ Smart Auto-Scan
               </Text>
-              {!isPro && <ProLockBadge />}
+              {!hasProScanAccess && <ProLockBadge />}
             </TouchableOpacity>
 
             {/* Primary Action Buttons */}
@@ -1845,22 +2131,17 @@ function CamScannerMain({ theme, onToggleTheme }) {
             {/* Secondary Action Pills */}
             <View style={styles.secondaryRow}>
               <TouchableOpacity
-                style={styles.pillBtn}
-                onPress={handleStartInAppCamera}
-              >
-                <Text style={styles.pillBtnText}>📹 Live Scanner</Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
                 style={[
                   styles.pillBtn,
                   { flexDirection: 'row', justifyContent: 'center', gap: 5 },
-                  !isPro && { borderWidth: 1, borderColor: 'rgba(245, 158, 11, 0.35)' }
+                  !hasProScanAccess && { borderWidth: 1, borderColor: 'rgba(245, 158, 11, 0.35)' }
                 ]}
-                onPress={() => requirePro('Exact-Size ID Card Scanner', () => setCurrentScreen('idcard'))}
+                onPress={() =>
+                  requireProOrFreeScan('Exact-Size ID Card Scanner', () => setCurrentScreen('idcard'))
+                }
               >
                 <Text style={styles.pillBtnText}>🪪 ID Card</Text>
-                {!isPro && <ProLockBadge compact />}
+                {!hasProScanAccess && <ProLockBadge compact />}
               </TouchableOpacity>
 
               <TouchableOpacity
@@ -1872,8 +2153,38 @@ function CamScannerMain({ theme, onToggleTheme }) {
             </View>
           </View>
 
-          {/* Scanned Pages Section */}
-          <Text style={styles.sectionTitle}>Document Pages ({pages.length})</Text>
+          {/* Scanned Pages Section Header + Direct Share Button */}
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              marginBottom: 12
+            }}
+          >
+            <Text style={[styles.sectionTitle, { marginBottom: 0 }]}>
+              Document Pages ({pages.length})
+            </Text>
+            {pages.length > 0 && (
+              <TouchableOpacity
+                onPress={handleQuickShareDocument}
+                disabled={isExporting}
+                activeOpacity={0.8}
+                style={{
+                  backgroundColor: 'rgba(16, 185, 129, 0.14)',
+                  borderColor: 'rgba(16, 185, 129, 0.45)',
+                  borderWidth: 1,
+                  borderRadius: 99,
+                  paddingHorizontal: 12,
+                  paddingVertical: 5
+                }}
+              >
+                <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
+                  📤 Share
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
 
           {pages.length === 0 ? (
             <View style={styles.emptyState}>
@@ -1912,9 +2223,19 @@ function CamScannerMain({ theme, onToggleTheme }) {
                     <TouchableOpacity onPress={() => setPreviewPageIndex(idx)}>
                       <Text style={styles.pageNum}>Page {idx + 1}</Text>
                     </TouchableOpacity>
-                    <TouchableOpacity onPress={() => handleDeletePage(idx)}>
-                      <Text style={styles.pageDelText}>Delete</Text>
-                    </TouchableOpacity>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                      <TouchableOpacity
+                        disabled={isExporting}
+                        onPress={() => handleExportImage(idx)}
+                      >
+                        <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
+                          Share
+                        </Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity onPress={() => handleDeletePage(idx)}>
+                        <Text style={styles.pageDelText}>Delete</Text>
+                      </TouchableOpacity>
+                    </View>
                   </View>
                 </View>
               ))}
@@ -1945,7 +2266,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
           </View>
         </ScrollView>
 
-        {/* Sticky Export Bar: Image (JPG) & PDF */}
+        {/* Sticky Export Bar: Export as Image & Export as PDF */}
         <View style={[styles.bottomBar, { flexDirection: 'row', gap: 10 }]}>
           <TouchableOpacity
             style={[
@@ -1964,26 +2285,23 @@ function CamScannerMain({ theme, onToggleTheme }) {
             {isExporting ? (
               <ActivityIndicator color={theme.secondaryBtnText} />
             ) : (
-              <Text style={[styles.exportBtnText, { color: theme.secondaryBtnText, fontSize: 14 }]}>
-                🖼️ Image
+              <Text style={[styles.exportBtnText, { color: theme.secondaryBtnText, fontSize: 13 }]}>
+                🖼️ Export as Image
               </Text>
             )}
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={[styles.exportBtn, { flex: 1.5 }, pages.length === 0 && styles.btnDisabled]}
+            style={[styles.exportBtn, { flex: 1 }, pages.length === 0 && styles.btnDisabled]}
             disabled={pages.length === 0 || isExporting}
             onPress={handleExportPDF}
           >
             {isExporting ? (
               <ActivityIndicator color="#FFFFFF" />
             ) : (
-              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                <Text style={[styles.exportBtnText, { fontSize: 14 }]}>
-                  📥 {pages.length > 1 ? 'Multi-Page ' : ''}PDF ({pages.length})
-                </Text>
-                {pages.length > 1 && !isPro && <ProLockBadge />}
-              </View>
+              <Text style={[styles.exportBtnText, { fontSize: 13 }]}>
+                📥 Export as PDF
+              </Text>
             )}
           </TouchableOpacity>
         </View>
@@ -2206,7 +2524,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
                     disabled={isExporting}
                     onPress={() => handleExportImage(previewPageIndex)}
                   >
-                    <Text style={[styles.cropActionText, { color: '#FFFFFF' }]}>🖼️ Save Image</Text>
+                    <Text style={[styles.cropActionText, { color: '#FFFFFF' }]}>📤 Share</Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity
@@ -2537,6 +2855,59 @@ function CamScannerMain({ theme, onToggleTheme }) {
             )}
           </TouchableOpacity>
         </View>
+
+        {/* Processing Overlay centered directly on top of the green ID Card Frame */}
+        {isCapturingId && (
+          <View
+            style={[
+              StyleSheet.absoluteFillObject,
+              {
+                backgroundColor: 'rgba(15, 23, 42, 0.72)',
+                zIndex: 100
+              }
+            ]}
+          >
+            <View
+              style={{
+                position: 'absolute',
+                top: ID_FRAME_Y,
+                left: ID_FRAME_X,
+                width: ID_FRAME_W,
+                height: ID_FRAME_H,
+                backgroundColor: 'rgba(15, 23, 42, 0.92)',
+                borderColor: '#10B981',
+                borderWidth: 2,
+                borderRadius: 12,
+                alignItems: 'center',
+                justifyContent: 'center',
+                paddingHorizontal: 20
+              }}
+            >
+              <ActivityIndicator size="large" color="#10B981" />
+              <Text
+                style={{
+                  color: '#FFFFFF',
+                  fontSize: 16,
+                  fontWeight: '700',
+                  marginTop: 12,
+                  textAlign: 'center'
+                }}
+              >
+                Straightening ID Card...
+              </Text>
+              <Text
+                style={{
+                  color: '#94A3B8',
+                  fontSize: 12,
+                  marginTop: 4,
+                  textAlign: 'center'
+                }}
+              >
+                Detecting edges & aligning exact card dimensions
+              </Text>
+            </View>
+          </View>
+        )}
       </View>
     );
   }
@@ -2668,7 +3039,12 @@ function CamScannerMain({ theme, onToggleTheme }) {
 
         {/* Header */}
         <View style={styles.editorHeader}>
-          <TouchableOpacity onPress={() => setCurrentScreen('home')}>
+          <TouchableOpacity
+            onPress={() => {
+              pendingFreeProScanRef.current = false;
+              setCurrentScreen('home');
+            }}
+          >
             <Text style={styles.editorNavText}>Cancel</Text>
           </TouchableOpacity>
           <Text style={styles.editorTitle}>Adjust Corners</Text>
@@ -2761,20 +3137,31 @@ function CamScannerMain({ theme, onToggleTheme }) {
           </View>
         </View>
 
-        {/* Bottom Actions: 100% On-Device Auto-Detect (default) + Manual Fine-Tune */}
+        {/* Bottom Actions: Pro Auto-Detect (included in 3 Free Pro Scans) + Manual Crop Controls */}
         <View style={styles.cropBottomBar}>
           <TouchableOpacity
-            style={[styles.cropActionBtn, { backgroundColor: 'rgba(16, 185, 129, 0.16)', borderWidth: 1, borderColor: '#10B981' }]}
+            style={[
+              styles.cropActionBtn,
+              { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5 },
+              hasProScanAccess
+                ? { backgroundColor: 'rgba(16, 185, 129, 0.16)', borderWidth: 1, borderColor: '#10B981' }
+                : { borderWidth: 1, borderColor: 'rgba(245, 158, 11, 0.45)' }
+            ]}
             onPress={() =>
-              runOnDeviceAutoDetect(
-                rawImageUri || currentImageUri,
-                rawImageSize.width,
-                rawImageSize.height
+              requireProOrFreeScan('Smart Auto-Detect & Straightening', () =>
+                runOnDeviceAutoDetect(
+                  rawImageUri || currentImageUri,
+                  rawImageSize.width,
+                  rawImageSize.height
+                )
               )
             }
             disabled={isAiProcessing}
           >
-            <Text style={[styles.cropActionText, { color: '#10B981' }]}>✨ Auto Detect</Text>
+            <Text style={[styles.cropActionText, hasProScanAccess && { color: '#10B981' }]}>
+              ✨ Auto Detect
+            </Text>
+            {!hasProScanAccess && <ProLockBadge compact />}
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.cropActionBtn}
