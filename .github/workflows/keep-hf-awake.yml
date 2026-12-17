@@ -1,9 +1,9 @@
-name: Keep FlatScan Hugging Face Space Awake
+name: Keep FlatScan Render API Warm
 
 on:
   schedule:
-    # Ping once every 24 hours so the free Hugging Face Space never hits the 48h sleep limit
-    - cron: '0 6 * * *'
+    # Ping every 14 minutes to minimize Render free-tier cold starts
+    - cron: '*/14 * * * *'
   workflow_dispatch:
 
 jobs:
@@ -11,9 +11,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Ping FlatScan OpenCV API health endpoint
-        run: |
-          if [ -n "${{ secrets.FLATSCAN_API_URL }}" ]; then
-            curl -fsS "${{ secrets.FLATSCAN_API_URL }}/api/mobile/health"
-          else
-            echo "Set the FLATSCAN_API_URL repository secret (e.g. https://<user>-flatscan-api.hf.space) to enable keep-alive."
-          fi
+        run: curl -fsS "https://flatscan-api.onrender.com/api/mobile/health"
