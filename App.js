@@ -42,6 +42,10 @@ import {
   PRIVACY_POLICY_SECTIONS,
   TERMS_OF_USE_SECTIONS
 } from './legal';
+import {
+  detectDocumentCornersFromUri,
+  applyColorMatrixToJpegBase64
+} from './edgeDetector';
 import Svg, {
   Defs,
   Filter,
@@ -73,6 +77,11 @@ if (HAS_NATIVE_SCANNER) {
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
+// Optional HTTPS OpenCV Cloud API (e.g., free Hugging Face Space: https://<user>-flatscan-api.hf.space)
+// Set EXPO_PUBLIC_API_URL in .env (for Expo Go) and eas.json (for TestFlight / App Store).
+// When unset or offline, FlatScan automatically falls back to 100% on-device detection & cropping.
+const CLOUD_API_URL = (process.env.EXPO_PUBLIC_API_URL || '').trim().replace(/\/$/, '');
+
 // Available FlatScan Filters (Pro filters unlocked via One-Time Purchase)
 const FILTERS = [
   { id: 'original', name: 'Original', icon: '📷', pro: false },
@@ -84,6 +93,17 @@ const FILTERS = [
   { id: 'no_shadow', name: 'No Shadow', icon: '💡', pro: true },
   { id: 'invert', name: 'Invert', icon: '🔄', pro: true }
 ];
+
+// Exact 4x5 SVG ColorMatrix values shared by Enhance preview, PDF export, and JPEG image export
+const FILTER_COLOR_MATRICES = {
+  magic: '1.45 0 0 0 -0.12  0 1.45 0 0 -0.12  0 0 1.45 0 -0.12  0 0 0 1 0',
+  bw: '2.6 2.6 2.6 0 -2.2  2.6 2.6 2.6 0 -2.2  2.6 2.6 2.6 0 -2.2  0 0 0 1 0',
+  bw2: '1.8 1.8 1.8 0 -1.2  1.8 1.8 1.8 0 -1.2  1.8 1.8 1.8 0 -1.2  0 0 0 1 0',
+  grayscale: '0.33 0.33 0.33 0 0  0.33 0.33 0.33 0 0  0.33 0.33 0.33 0 0  0 0 0 1 0',
+  lighten: '1.22 0 0 0 0.14  0 1.22 0 0 0.14  0 0 1.22 0 0.14  0 0 0 1 0',
+  no_shadow: '1.35 0 0 0 0.18  0 1.35 0 0 0.18  0 0 1.35 0 0.18  0 0 0 1 0',
+  invert: '-1 0 0 0 1  0 -1 0 0 1  0 0 -1 0 1  0 0 0 1 0'
+};
 
 // Lightweight crisp vector padlock icon (zero extra bundle overhead)
 function LockIcon({ size = 11, color = '#FBBF24' }) {
@@ -345,6 +365,10 @@ function CamScannerMain({ theme, onToggleTheme }) {
   // Purchases & Coordinate Mapping
   // ==========================================
   useEffect(() => {
+    // Non-blocking warm-up ping for HTTPS OpenCV Space (never hits local network)
+    if (CLOUD_API_URL && CLOUD_API_URL.startsWith('https://')) {
+      fetch(`${CLOUD_API_URL}/api/mobile/health`).catch(() => {});
+    }
     (async () => {
       await initPurchases();
       const unlocked = await checkProStatus();
@@ -448,6 +472,71 @@ function CamScannerMain({ theme, onToggleTheme }) {
     ]);
   };
 
+  const runOnDeviceAutoDetect = async (uri, imgW, imgH) => {
+    const w = imgW || rawImageSize.width;
+    const h = imgH || rawImageSize.height;
+    cornersDetectedRef.current = false;
+    resetCropCorners(w, h, 0.04);
+
+    try {
+      let localUri = uri;
+      if (localUri && localUri.startsWith('http') && FileSystem.cacheDirectory) {
+        const dlPath = `${FileSystem.cacheDirectory}flatscan_det_${Date.now()}.jpg`;
+        const dl = await FileSystem.downloadAsync(localUri, dlPath);
+        localUri = dl.uri;
+      }
+      if (!localUri) return;
+      setIsAiProcessing(true);
+      setAiStatusText('Auto-detecting document edges...');
+
+      // 1. Primary: HTTPS OpenCV Cloud API (Hugging Face Space) if configured
+      if (CLOUD_API_URL && CLOUD_API_URL.startsWith('https://')) {
+        try {
+          const compact = await ImageManipulator.manipulateAsync(
+            localUri,
+            [{ resize: { width: 900 } }],
+            { compress: 0.82, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+          );
+          if (compact?.base64) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 9000);
+            const res = await fetch(`${CLOUD_API_URL}/api/mobile/detect`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ image: `data:image/jpeg;base64,${compact.base64}` }),
+              signal: controller.signal
+            });
+            clearTimeout(timer);
+            const json = await res.json();
+            if (json && json.success && Array.isArray(json.normalized_corners) && json.normalized_corners.length === 4) {
+              const detW = json.width || w;
+              const detH = json.height || h;
+              setRawImageSize({ width: detW, height: detH });
+              setCurrentImageSize({ width: detW, height: detH });
+              cornersDetectedRef.current = true;
+              applyNormalizedCorners(json.normalized_corners, detW, detH);
+              return;
+            }
+          }
+        } catch (cloudErr) {
+          // Seamless fallback to on-device detector below if offline or waking up
+        }
+      }
+
+      // 2. Fallback: 100% On-Device Pure-JS Edge Detector (offline)
+      const detected = await detectDocumentCornersFromUri(localUri, ImageManipulator);
+      if (detected && detected.length === 4) {
+        cornersDetectedRef.current = true;
+        applyNormalizedCorners(detected, w, h);
+      }
+    } catch (e) {
+      // Keep clean default 4% frame if detection fails
+    } finally {
+      setIsAiProcessing(false);
+      setAiStatusText('');
+    }
+  };
+
   const openImageInCropEditor = (uri, base64, width, height) => {
     const w = width || 1000;
     const h = height || 1400;
@@ -464,7 +553,8 @@ function CamScannerMain({ theme, onToggleTheme }) {
     setActiveSignature(null);
     setEditingPageIndex(null);
     setCurrentScreen('crop');
-    resetCropCorners(w, h, 0.04);
+    // Smart auto-detection runs automatically by default on-device (100% offline)
+    runOnDeviceAutoDetect(uri, w, h);
   };
 
   // Option 2: Native On-Device Scanner (Apple VisionKit on iOS / Google ML Kit on Android)
@@ -734,10 +824,10 @@ function CamScannerMain({ theme, onToggleTheme }) {
       rawImageSize.height
     );
 
-    // Perform real on-device pixel crop to the user's 4-corner selection (100% offline)
+    // 1. Primary: HTTPS OpenCV Cloud API for true 4-point perspective straightening + dewarp
     try {
       setIsAiProcessing(true);
-      setAiStatusText('Cropping document...');
+      setAiStatusText(CLOUD_API_URL ? 'Straightening document...' : 'Cropping document...');
       let localUri = sourceUri;
       if (localUri && localUri.startsWith('http') && FileSystem.cacheDirectory) {
         const dlPath = `${FileSystem.cacheDirectory}flatscan_src_${Date.now()}.jpg`;
@@ -746,7 +836,51 @@ function CamScannerMain({ theme, onToggleTheme }) {
       }
 
       if (localUri) {
-        // Normalize EXIF orientation first so portrait/landscape dimensions match screen
+        if (CLOUD_API_URL && CLOUD_API_URL.startsWith('https://')) {
+          try {
+            const prepared = await ImageManipulator.manipulateAsync(
+              localUri,
+              [{ resize: { width: 1600 } }],
+              { compress: 0.9, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+            );
+            if (prepared?.base64) {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), 14000);
+              const res = await fetch(`${CLOUD_API_URL}/api/mobile/process`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  image: `data:image/jpeg;base64,${prepared.base64}`,
+                  normalized_corners: normCorners,
+                  dewarp: true,
+                  deskew: true,
+                  flatten_wrinkles: false,
+                  filter: 'original'
+                }),
+                signal: controller.signal
+              });
+              clearTimeout(timer);
+              const json = await res.json();
+              if (json && json.success && json.image) {
+                if (json.width && json.height) {
+                  setCurrentImageSize({ width: json.width, height: json.height });
+                }
+                setFlattenedImageUri(json.image);
+                setFlattenedImageBase64(json.image);
+                setCurrentImageUri(json.image);
+                setCurrentImageBase64(json.image);
+                setCurrentFilter('original');
+                setFilterAppliedOnServer(false);
+                setCurrentScreen('enhance');
+                return;
+              }
+            }
+          } catch (cloudErr) {
+            // Seamless fallback to on-device crop below if offline
+          }
+        }
+
+        // 2. Fallback: Real on-device pixel crop to the user's 4-corner selection (100% offline)
         const upright = await ImageManipulator.manipulateAsync(localUri, [], {
           compress: 1,
           format: ImageManipulator.SaveFormat.JPEG
@@ -1116,6 +1250,107 @@ function CamScannerMain({ theme, onToggleTheme }) {
   };
 
   // ==========================================
+  // Export as High-Res Image (JPEG) — Save to Photos / Share
+  // ==========================================
+  const handleExportImage = async (targetIndex = null) => {
+    if (pages.length === 0) {
+      Alert.alert('No Pages', 'Please scan or add at least one page to export an image.');
+      return;
+    }
+
+    // If multi-page and called from Home bar without a specific page index, let user pick which page
+    if (targetIndex === null && pages.length > 1) {
+      const buttons = pages.slice(0, 6).map((_, idx) => ({
+        text: `Page ${idx + 1}`,
+        onPress: () => handleExportImage(idx)
+      }));
+      buttons.push({ text: 'Cancel', style: 'cancel' });
+      Alert.alert(
+        'Export Page as Image',
+        'Choose a page to save to Photos or share as JPEG (or tap any page thumbnail to preview & export).',
+        buttons
+      );
+      return;
+    }
+
+    const idx = targetIndex !== null ? targetIndex : 0;
+    const page = pages[idx];
+    if (!page) return;
+
+    setIsExporting(true);
+    try {
+      let localUri = page.uri;
+      if (localUri && localUri.startsWith('http') && FileSystem.cacheDirectory) {
+        const dlPath = `${FileSystem.cacheDirectory}flatscan_img_${Date.now()}.jpg`;
+        const dl = await FileSystem.downloadAsync(localUri, dlPath);
+        localUri = dl.uri;
+      }
+
+      const actions = [];
+      const rot = ((page.rotation || 0) % 360 + 360) % 360;
+      if (rot !== 0) {
+        actions.push({ rotate: rot });
+      }
+
+      const filterMatrix =
+        page.filter && page.filter !== 'original' && !page.filterAppliedOnServer
+          ? FILTER_COLOR_MATRICES[page.filter]
+          : null;
+
+      // Resize slightly only when baking a pure-JS ColorMatrix filter for fast <300ms encoding
+      if (filterMatrix) {
+        actions.push({ resize: { width: 1400 } });
+      }
+
+      const manipulated = await ImageManipulator.manipulateAsync(localUri, actions, {
+        compress: 0.94,
+        format: ImageManipulator.SaveFormat.JPEG,
+        base64: Boolean(filterMatrix)
+      });
+
+      const safeTitle = (docTitle || 'FlatScan_Document').replace(/[^a-zA-Z0-9_\- ]/g, '').trim() || 'FlatScan_Document';
+      const suffix = pages.length > 1 ? `_Page${idx + 1}` : '';
+      let finalUri = manipulated.uri;
+
+      if (FileSystem.cacheDirectory) {
+        const namedPath = `${FileSystem.cacheDirectory}${safeTitle}${suffix}.jpg`;
+        if (filterMatrix && manipulated.base64) {
+          const filteredB64 = applyColorMatrixToJpegBase64(manipulated.base64, filterMatrix, 92);
+          if (filteredB64) {
+            await FileSystem.writeAsStringAsync(namedPath, filteredB64, {
+              encoding: FileSystem.EncodingType.Base64
+            });
+            finalUri = namedPath;
+          }
+        } else {
+          try {
+            await FileSystem.deleteAsync(namedPath, { idempotent: true });
+            await FileSystem.copyAsync({ from: manipulated.uri, to: namedPath });
+            finalUri = namedPath;
+          } catch (copyErr) {
+            finalUri = manipulated.uri;
+          }
+        }
+      }
+
+      const canShare = await Sharing.isAvailableAsync();
+      if (canShare) {
+        await Sharing.shareAsync(finalUri, {
+          mimeType: 'image/jpeg',
+          dialogTitle: `Save or Share ${safeTitle}${suffix}.jpg`,
+          UTI: 'public.jpeg'
+        });
+      } else {
+        Alert.alert('Image Ready', `Saved to: ${finalUri}`);
+      }
+    } catch (err) {
+      Alert.alert('Image Export Error', err.message || 'Failed to export image.');
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  // ==========================================
   // Multi-Page PDF Generation & Sharing (Base64 Inline)
   // ==========================================
   const handleExportPDF = async () => {
@@ -1396,7 +1631,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
             {[
               '✨ Smart Auto-Scan (Live Edge Detection & Straightening)',
               '🪪 Exact-Size ID Card Scanner (Front & Back)',
-              '📄 Unlimited Multi-Page PDF Exports',
+              '📄 Unlimited Multi-Page PDF & High-Res Image Exports',
               '🎨 Pro Filters (Magic Color, B&W 2, No Shadow & Invert)',
               '✍️ Finger Signatures & Custom Security Watermarks',
               '🔒 100% On-Device & Offline — Total Privacy',
@@ -1561,7 +1796,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
           <View style={styles.bannerCard}>
             <Text style={styles.bannerTitle}>Smart Document Capture</Text>
             <Text style={styles.bannerDesc}>
-              Live auto-edge detection, perspective straightening, exact-size ID scanning, and multi-page PDF export — 100% on-device.
+              Auto-edge detection, perspective straightening, exact-size ID scanning, and PDF or Image export — 100% on-device.
             </Text>
 
             {/* Native On-Device Smart Scanner CTA (Pro Selling Point) */}
@@ -1710,19 +1945,42 @@ function CamScannerMain({ theme, onToggleTheme }) {
           </View>
         </ScrollView>
 
-        {/* Sticky Export PDF Bar */}
-        <View style={styles.bottomBar}>
+        {/* Sticky Export Bar: Image (JPG) & PDF */}
+        <View style={[styles.bottomBar, { flexDirection: 'row', gap: 10 }]}>
           <TouchableOpacity
-            style={[styles.exportBtn, pages.length === 0 && styles.btnDisabled]}
+            style={[
+              styles.exportBtn,
+              {
+                flex: 1,
+                backgroundColor: theme.secondaryBtnBg,
+                borderWidth: 1,
+                borderColor: theme.borderStrong
+              },
+              pages.length === 0 && styles.btnDisabled
+            ]}
+            disabled={pages.length === 0 || isExporting}
+            onPress={() => handleExportImage(null)}
+          >
+            {isExporting ? (
+              <ActivityIndicator color={theme.secondaryBtnText} />
+            ) : (
+              <Text style={[styles.exportBtnText, { color: theme.secondaryBtnText, fontSize: 14 }]}>
+                🖼️ Image
+              </Text>
+            )}
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.exportBtn, { flex: 1.5 }, pages.length === 0 && styles.btnDisabled]}
             disabled={pages.length === 0 || isExporting}
             onPress={handleExportPDF}
           >
             {isExporting ? (
               <ActivityIndicator color="#FFFFFF" />
             ) : (
-              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
-                <Text style={styles.exportBtnText}>
-                  📥 Export {pages.length > 1 ? 'Multi-Page ' : ''}PDF ({pages.length})
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                <Text style={[styles.exportBtnText, { fontSize: 14 }]}>
+                  📥 {pages.length > 1 ? 'Multi-Page ' : ''}PDF ({pages.length})
                 </Text>
                 {pages.length > 1 && !isPro && <ProLockBadge />}
               </View>
@@ -1933,7 +2191,7 @@ function CamScannerMain({ theme, onToggleTheme }) {
                   })()}
                 </View>
 
-                {/* Preview Bottom Navigation Bar */}
+                {/* Preview Bottom Navigation & Export Image Bar */}
                 <View style={styles.cropBottomBar}>
                   <TouchableOpacity
                     style={[styles.cropActionBtn, previewPageIndex === 0 && styles.btnDisabled]}
@@ -1944,10 +2202,18 @@ function CamScannerMain({ theme, onToggleTheme }) {
                   </TouchableOpacity>
 
                   <TouchableOpacity
+                    style={[styles.cropActionBtn, { backgroundColor: '#059669' }]}
+                    disabled={isExporting}
+                    onPress={() => handleExportImage(previewPageIndex)}
+                  >
+                    <Text style={[styles.cropActionText, { color: '#FFFFFF' }]}>🖼️ Save Image</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
                     style={[styles.cropActionBtn, { backgroundColor: '#7F1D1D' }]}
                     onPress={() => handleDeletePage(previewPageIndex)}
                   >
-                    <Text style={styles.cropActionText}>Delete</Text>
+                    <Text style={[styles.cropActionText, { color: '#FFFFFF' }]}>Delete</Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity
@@ -2495,48 +2761,37 @@ function CamScannerMain({ theme, onToggleTheme }) {
           </View>
         </View>
 
-        {/* Quick On-Device Smart Auto-Scan Shortcut */}
-        <View style={{ paddingHorizontal: 16, marginBottom: 6 }}>
-          <TouchableOpacity
-            style={[
-              styles.choicePill,
-              {
-                backgroundColor: isPro ? 'rgba(16, 185, 129, 0.14)' : theme.cardAlt,
-                borderColor: isPro ? '#10B981' : 'rgba(245, 158, 11, 0.45)',
-                paddingVertical: 11,
-                flexDirection: 'row',
-                justifyContent: 'center',
-                alignItems: 'center',
-                gap: 6
-              }
-            ]}
-            onPress={() => requirePro('Smart Auto-Scan', handleSmartOnDeviceScan)}
-            disabled={isAiProcessing}
-          >
-            <Text
-              style={[
-                styles.choicePillText,
-                { color: isPro ? '#10B981' : theme.text }
-              ]}
-            >
-              ✨ Use Smart Auto-Scan (Auto-Edge & Straighten)
-            </Text>
-            {!isPro && <ProLockBadge compact />}
-          </TouchableOpacity>
-        </View>
-
-        {/* Bottom Actions: 100% On-Device Crop Controls */}
+        {/* Bottom Actions: 100% On-Device Auto-Detect (default) + Manual Fine-Tune */}
         <View style={styles.cropBottomBar}>
           <TouchableOpacity
-            style={styles.cropActionBtn}
-            onPress={() => resetCropCorners(rawImageSize.width, rawImageSize.height, 0.04)}
+            style={[styles.cropActionBtn, { backgroundColor: 'rgba(16, 185, 129, 0.16)', borderWidth: 1, borderColor: '#10B981' }]}
+            onPress={() =>
+              runOnDeviceAutoDetect(
+                rawImageUri || currentImageUri,
+                rawImageSize.width,
+                rawImageSize.height
+              )
+            }
             disabled={isAiProcessing}
           >
-            <Text style={styles.cropActionText}>↺ Reset Frame</Text>
+            <Text style={[styles.cropActionText, { color: '#10B981' }]}>✨ Auto Detect</Text>
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.cropActionBtn}
-            onPress={handleSelectAllCrop}
+            onPress={() => {
+              cornersDetectedRef.current = true;
+              resetCropCorners(rawImageSize.width, rawImageSize.height, 0.04);
+            }}
+            disabled={isAiProcessing}
+          >
+            <Text style={styles.cropActionText}>↺ Reset</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.cropActionBtn}
+            onPress={() => {
+              cornersDetectedRef.current = true;
+              handleSelectAllCrop();
+            }}
             disabled={isAiProcessing}
           >
             <Text style={styles.cropActionText}>⛶ Select All</Text>

@@ -15,7 +15,7 @@
         "NSPhotoLibraryUsageDescription": "FlatScan needs photo library access to import documents.",
         "ITSAppUsesNonExemptEncryption": false
       },
-      "buildNumber": "9"
+      "buildNumber": "10"
     },
     "android": {
       "package": "com.fajostech.flatscan",
